@@ -184,6 +184,36 @@ def _default_transforms():
     ]
 
 
+def export_split_parts_glb(
+    mesh: trimesh.Trimesh,
+    face_labels: np.ndarray,
+    out_path: Union[str, Path],
+) -> int:
+    """
+    Export a multi-node .glb where each part ID is its own selectable/movable
+    object (`part_00`, `part_01`, ...) preserving the original mesh UVs/textures.
+    Returns the number of exported part nodes.
+    """
+    scene = trimesh.Scene()
+    unique_ids, counts = np.unique(face_labels, return_counts=True)
+    # Largest parts first for clean outliner ordering
+    order = np.argsort(-counts)
+    exported = 0
+    for idx in order:
+        cid = int(unique_ids[idx])
+        face_idx = np.nonzero(face_labels == cid)[0]
+        if len(face_idx) == 0:
+            continue
+        sub = mesh.submesh([face_idx], append=True)
+        if sub is None or len(sub.faces) == 0:
+            continue
+        name = f"part_{exported:02d}"
+        scene.add_geometry(sub, node_name=name, geom_name=name)
+        exported += 1
+    scene.export(str(out_path))
+    return exported
+
+
 def _cluster_and_export(
     model: SAMPart3D,
     dataset: SAMPart3DDataset16Views,
@@ -191,6 +221,7 @@ def _cluster_and_export(
     scales: Sequence[float],
     results_dir: Path,
     device: torch.device,
+    split_parts: bool = True,
 ) -> Dict[str, dict]:
     results_dir.mkdir(parents=True, exist_ok=True)
     palette = _build_palette(seed=42)
@@ -295,6 +326,11 @@ def _cluster_and_export(
         glb_path = results_dir / f"mesh_{scale}.glb"
         colored.export(str(glb_path))
 
+        parts_glb_path = None
+        if split_parts:
+            parts_glb_path = results_dir / f"parts_{scale}.glb"
+            export_split_parts_glb(mesh, mesh_group, parts_glb_path)
+
         dt = time.perf_counter() - t0
         n_parts = int(len(np.unique(mesh_group)))
         scale_summary[str(scale)] = {
@@ -302,6 +338,7 @@ def _cluster_and_export(
             "seconds": round(dt, 2),
             "labels_npy": str(npy_path),
             "colored_glb": str(glb_path),
+            "parts_glb": str(parts_glb_path) if parts_glb_path else None,
         }
         print(f"  [scale {scale}] {n_parts} parts ({dt:.1f}s) -> {glb_path.name}")
 
