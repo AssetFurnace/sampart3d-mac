@@ -201,12 +201,23 @@ def _cluster_and_export(
             input_dict["scale"] = float(scale)
             instance_feat = model(input_dict).detach().cpu().numpy()
 
-        clusterer = HDBSCAN(
-            cluster_selection_epsilon=0.1,
-            min_samples=30,
-            min_cluster_size=30,
-            allow_single_cluster=False,
-        ).fit(instance_feat)
+        try:
+            clusterer = HDBSCAN(
+                cluster_selection_epsilon=0.1,
+                min_samples=30,
+                min_cluster_size=30,
+                allow_single_cluster=False,
+                copy=True,
+            ).fit(instance_feat)
+        except TypeError:
+            # Known scikit-learn HDBSCAN + NumPy 2.x bug when epsilon_search reaches root
+            clusterer = HDBSCAN(
+                cluster_selection_epsilon=0.0,
+                min_samples=30,
+                min_cluster_size=30,
+                allow_single_cluster=True,
+                copy=True,
+            ).fit(instance_feat)
         labels = clusterer.labels_.copy()
 
         invalid_mask = labels == -1

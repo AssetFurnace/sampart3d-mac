@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Handle scikit-learn `HDBSCAN` + NumPy 2.x `traverse_upwards` `TypeError` fallback when `cluster_selection_epsilon` merges to root, and set `copy=True`.
 - Gemini Neon: Cache valid pixel coordinates per view in `SAMPart3DDataset16Views` and batch host-to-device transfer in `get_data` (eliminates 90x `torch.nonzero` GPU scans and 270 tiny transfers per training iteration).
 - Gemini Neon: Replace `(num_pairs, 384)` pair gathers (~6 GB/iter) in `SAMPart3D.get_loss` with batched `torch.bmm` pairwise Euclidean distances (`23 MB/iter`, zero dynamic `torch.where` syncs on MPS); verified `< 1e-5` parity in `tests/test_mps_compat.py`.
 - Gemini Neon: Normalize SAM `mask-generation` outputs across `transformers 4.x` (`np.ndarray`) and `5.x` (`torch.Tensor`).
