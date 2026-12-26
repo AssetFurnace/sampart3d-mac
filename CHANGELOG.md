@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Add compiled Apple MLX per-object MLP trainer (`mlx_mlp.py`) and parity unit tests (`tests/test_mlx_mlp.py`) with fast NumPy pixel sampling, 1D quantile LUT, `mx.compile` AdamW + OneCycleLR, and exact PyTorch `state_dict` weight round-trip.
 - Gemini Neon: Add `README.md` with Quickstart, verified Apple Silicon benchmark table, patch breakdown, and reusable Python API docs.
 - Gemini Neon: Handle scikit-learn `HDBSCAN` + NumPy 2.x `traverse_upwards` `TypeError` fallback when `cluster_selection_epsilon` merges to root, and set `copy=True`.
 - Gemini Neon: Cache valid pixel coordinates per view in `SAMPart3DDataset16Views` and batch host-to-device transfer in `get_data` (eliminates 90x `torch.nonzero` GPU scans and 270 tiny transfers per training iteration).
