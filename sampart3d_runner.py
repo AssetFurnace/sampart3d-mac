@@ -213,16 +213,27 @@ def _cluster_and_export(
                 min_cluster_size=30,
                 allow_single_cluster=False,
                 copy=True,
+                n_jobs=-1,
             ).fit(instance_feat)
         except TypeError:
             # Known scikit-learn HDBSCAN + NumPy 2.x bug when epsilon_search reaches root
-            clusterer = HDBSCAN(
-                cluster_selection_epsilon=0.0,
-                min_samples=30,
-                min_cluster_size=30,
-                allow_single_cluster=True,
-                copy=True,
-            ).fit(instance_feat)
+            # (or cuML HDBSCAN which does not accept n_jobs/copy)
+            try:
+                clusterer = HDBSCAN(
+                    cluster_selection_epsilon=0.0,
+                    min_samples=30,
+                    min_cluster_size=30,
+                    allow_single_cluster=True,
+                    copy=True,
+                    n_jobs=-1,
+                ).fit(instance_feat)
+            except TypeError:
+                clusterer = HDBSCAN(
+                    cluster_selection_epsilon=0.1,
+                    min_samples=30,
+                    min_cluster_size=30,
+                    allow_single_cluster=False,
+                ).fit(instance_feat)
         labels = clusterer.labels_.copy()
 
         invalid_mask = labels == -1

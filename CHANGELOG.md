@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Enable multi-core `n_jobs=-1` for `sklearn.cluster.HDBSCAN` (with clean fallback for `cuML` on CUDA).
 - Gemini Neon: Pass `inputs=state, outputs=state` to `mx.compile` in `mlx_mlp.py` and add compiled `train_step` unit test in `tests/test_mlx_mlp.py`.
 - Gemini Neon: Add `--sam-points` and `--fast` (`points_per_side=24`) CLI/API options to `sampart3d_runner.py` for ~40% faster SAM mask extraction while keeping `sam-vit-huge`.
 - Gemini Neon: Wire compiled MLX MLP trainer (`mlx_mlp.py`) into `sampart3d_runner.py` (auto-enabled on Apple Silicon MPS, `--no-mlx` fallback) and add `mlx` to `setup_mac.sh`.
