@@ -1,5 +1,5 @@
 diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
-index 4ed6e7f..8312b79 100644
+index 4ed6e7f..2c8179e 100644
 --- a/pointcept/datasets/dataset_render_16views.py
 +++ b/pointcept/datasets/dataset_render_16views.py
 @@ -7,7 +7,10 @@ import torch
@@ -36,6 +36,40 @@ index 4ed6e7f..8312b79 100644
          self.logger = get_root_logger()
  
          self.extent_scale = extent_scale
+@@ -73,23 +82,23 @@ class SAMPart3DDataset16Views(Dataset):
+             )
+ 
+     def sample_pixel(self, masks, image_height=512, image_width=512):
+-        masks = masks.to(self.device)
+-        indices_batch = torch.zeros((self.batch_size*self.pixels_per_image, 3), device=self.device)
+-        random_imgs = torch.randint(0, len(masks), (self.batch_size,), device=self.device)
++        # Cache per-view valid (x, y) coords once on CPU (avoids 90x 512x512 nonzero GPU scans per iter)
++        if not hasattr(self, "_cached_valid_indices"):
++            self._cached_valid_indices = [
++                torch.nonzero(m.cpu(), as_tuple=False) for m in masks
++            ]
++        indices_batch = torch.zeros((self.batch_size * self.pixels_per_image, 3), dtype=torch.long)
++        random_imgs = torch.randint(0, len(self._cached_valid_indices), (self.batch_size,))
+         for i in range(self.batch_size):
+-            # Find the indices of the valid points in the mask
+-            valid_indices = torch.nonzero(masks[random_imgs[i]], as_tuple=False)
+-            # if len(valid_indices) == 0:
+-            #     continue
+-            # Randomly sample from the valid indices
++            img_i = int(random_imgs[i].item())
++            valid_indices = self._cached_valid_indices[img_i]
+             if len(valid_indices) >= self.pixels_per_image:
+                 indices = valid_indices[torch.randint(0, len(valid_indices), (self.pixels_per_image,))]
+             else:
+-                # Repeat the indices to fill up to pixels_per_image
+                 repeat_times = self.pixels_per_image // len(valid_indices) + 1
+                 indices = valid_indices.repeat(repeat_times, 1)[:self.pixels_per_image]
+ 
+-            indices_batch[i * self.pixels_per_image : (i + 1) * self.pixels_per_image, 0] = random_imgs[i]
++            indices_batch[i * self.pixels_per_image : (i + 1) * self.pixels_per_image, 0] = img_i
+             indices_batch[i * self.pixels_per_image : (i + 1) * self.pixels_per_image, 1:] = indices
+ 
+         return indices_batch
 @@ -128,15 +137,28 @@ class SAMPart3DDataset16Views(Dataset):
              
  
@@ -148,7 +182,7 @@ index 4ed6e7f..8312b79 100644
              padding=1,
          )
          eroded_masks = (eroded_masks >= 5).squeeze(1)  # (num_masks, H, W)
-@@ -347,8 +384,10 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -347,26 +384,27 @@ class SAMPart3DDataset16Views(Dataset):
          return pixel_mask_array
  
      def get_data_list(self):
@@ -160,7 +194,69 @@ index 4ed6e7f..8312b79 100644
 +        return sorted(data_list)
  
      def get_data(self, idx):
-         indices = self.sample_pixel(self.mapping_valid, 512, 512).long().detach().cpu()
+-        indices = self.sample_pixel(self.mapping_valid, 512, 512).long().detach().cpu()
++        indices = self.sample_pixel(self.mapping_valid, 512, 512)
+         npximg = self.pixels_per_image
+         img_ind = indices[:, 0]
+         x_ind = indices[:, 1]
+         y_ind = indices[:, 2]
+ 
+-        # sampled_imgs = img_ind[::npximg]
+-        mask_id = torch.zeros((indices.shape[0],), device=self.device)
+-        scale = torch.zeros((indices.shape[0],), device=self.device)
+-        mapping = torch.zeros((indices.shape[0],), device=self.device)
++        mask_id = torch.zeros((indices.shape[0],), dtype=torch.float32)
++        scale = torch.zeros((indices.shape[0],), dtype=torch.float32)
++        mapping = torch.zeros((indices.shape[0],), dtype=torch.long)
+ 
+         random_vec_sampling = (torch.rand((1,)) * torch.ones((npximg,))).view(-1, 1)
+         random_vec_densify = (torch.rand((1,)) * torch.ones((npximg,))).view(-1, 1)
+ 
+         for i in range(0, indices.shape[0], npximg):
+-            img_idx = img_ind[i]
++            img_idx = int(img_ind[i].item())
+ 
+             # calculate mapping
+             mapping[i : i + npximg] = self.mapping[img_idx][x_ind[i : i + npximg], y_ind[i : i + npximg]]
+@@ -381,9 +419,6 @@ class SAMPart3DDataset16Views(Dataset):
+                 dim=-1,
+             )
+ 
+-            # `per_pixel_index` encodes the list of groups that each pixel belongs to.
+-            # If there's only one group, then `per_pixel_index` is a 1D tensor
+-            # -- this will mess up the future `gather` operations.
+             if per_pixel_index.shape[-1] == 1:
+                 per_pixel_mask = per_pixel_index.squeeze()
+             else:
+@@ -396,7 +431,7 @@ class SAMPart3DDataset16Views(Dataset):
+                     torch.max(random_index.unsqueeze(-1) - 1, torch.Tensor([0]).int()),
+                 ).squeeze()
+ 
+-            mask_id[i : i + npximg] = per_pixel_mask.to(self.device)
++            mask_id[i : i + npximg] = per_pixel_mask
+ 
+             # interval scale supervision
+             curr_scale = self.scale_3d[img_idx][per_pixel_mask]
+@@ -415,14 +450,14 @@ class SAMPart3DDataset16Views(Dataset):
+                     )
+                     * random_vec_densify[random_index == j]
+                 )
+-            scale[i : i + npximg] = curr_scale.squeeze().to(self.device)
+-        
++            scale[i : i + npximg] = curr_scale.squeeze()
++
+         batch = dict()
+-        batch["mask_id"] = mask_id
+-        batch["scale"] = scale
++        batch["mask_id"] = mask_id.to(self.device)
++        batch["scale"] = scale.to(self.device)
+         batch["nPxImg"] = npximg
+         batch["obj"] = self.object
+-        batch["mapping"] = mapping.long()
++        batch["mapping"] = mapping.to(self.device)
+         return batch
+ 
+     def val_data(self):
 diff --git a/pointcept/datasets/sampart3d_util.py b/pointcept/datasets/sampart3d_util.py
 index 0e11a17..67d9881 100644
 --- a/pointcept/datasets/sampart3d_util.py
