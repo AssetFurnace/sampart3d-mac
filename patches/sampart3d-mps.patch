@@ -1,5 +1,5 @@
 diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
-index 4ed6e7f..31f4c92 100644
+index 4ed6e7f..0a604bd 100644
 --- a/pointcept/datasets/dataset_render_16views.py
 +++ b/pointcept/datasets/dataset_render_16views.py
 @@ -7,7 +7,10 @@ import torch
@@ -14,15 +14,19 @@ index 4ed6e7f..31f4c92 100644
  from copy import deepcopy
  from torch.utils.data import Dataset
  from collections.abc import Sequence
-@@ -16,6 +19,7 @@ from PIL import Image
+@@ -16,6 +19,11 @@ from PIL import Image
  
  from pointcept.utils.logger import get_root_logger
  from pointcept.utils.cache import shared_dict
-+from pointcept.models.utils.mps_compat import get_device, knn_query as _knn_query_fallback
++from pointcept.models.utils.mps_compat import (
++    get_device,
++    knn_query as _knn_query_fallback,
++    patch_torchvision_nms_dtype,
++)
  from .builder import DATASETS
  from .transform import Compose, TRANSFORMS
  from .sampart3d_util import *
-@@ -47,7 +51,8 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -47,7 +55,8 @@ class SAMPart3DDataset16Views(Dataset):
          self.split = split
          self.pixels_per_image = pixels_per_image
          self.batch_size = batch_size
@@ -32,7 +36,7 @@ index 4ed6e7f..31f4c92 100644
          self.logger = get_root_logger()
  
          self.extent_scale = extent_scale
-@@ -128,15 +133,27 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -128,15 +137,28 @@ class SAMPart3DDataset16Views(Dataset):
              
  
      def prepare_meta_data(self, data_path=None):
@@ -42,6 +46,7 @@ index 4ed6e7f..31f4c92 100644
 +        pipe_kwargs = dict(model=self.sam_model_id, device=sam_device)
 +        use_fp16 = os.environ.get("SAMPART3D_SAM_FP16", "1") != "0" and self.device.type in ("cuda", "mps")
 +        if use_fp16:
++            patch_torchvision_nms_dtype()
 +            sig = inspect.signature(pipeline).parameters
 +            if "dtype" in sig:
 +                pipe_kwargs["dtype"] = torch.float16
@@ -62,7 +67,7 @@ index 4ed6e7f..31f4c92 100644
  
          camera_angle_x = self.meta_data['camera_angle_x']
          for i, c2w_opengl in enumerate(self.meta_data["transforms"]):
-@@ -144,37 +161,50 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -144,37 +166,50 @@ class SAMPart3DDataset16Views(Dataset):
              c2w_opengl = np.array(c2w_opengl)
              self.logger.info(f"Processing frame_{i}")
              rgb_path = join(self.data_root, f"render_{i:04d}.webp")
@@ -122,7 +127,7 @@ index 4ed6e7f..31f4c92 100644
                  masks = []
  
              # mask filter
-@@ -259,7 +289,7 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -259,7 +294,7 @@ class SAMPart3DDataset16Views(Dataset):
          # ignore erode
          eroded_masks = torch.conv2d(
              all_masks.unsqueeze(1).float(),
@@ -131,7 +136,7 @@ index 4ed6e7f..31f4c92 100644
              padding=1,
          )
          eroded_masks = (eroded_masks >= 5).squeeze(1)  # (num_masks, H, W)
-@@ -347,8 +377,10 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -347,8 +382,10 @@ class SAMPart3DDataset16Views(Dataset):
          return pixel_mask_array
  
      def get_data_list(self):
@@ -913,10 +918,10 @@ index 8a737ae..cb91738 100644
                  else:
 diff --git a/pointcept/models/utils/mps_compat.py b/pointcept/models/utils/mps_compat.py
 new file mode 100644
-index 0000000..8de9fae
+index 0000000..7221955
 --- /dev/null
 +++ b/pointcept/models/utils/mps_compat.py
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,370 @@
 +"""
 +Device-agnostic pure-PyTorch / Apple Silicon MPS drop-ins for SAMPart3D's
 +CUDA-only dependencies (spconv, torch_scatter, pointops, tinycudann).
@@ -1262,6 +1267,31 @@ index 0000000..8de9fae
 +
 +    def forward(self, x: torch.Tensor) -> torch.Tensor:
 +        return self.net(x)
++
++
++def patch_torchvision_nms_dtype() -> None:
++    """
++    Fix torchvision.ops.nms / batched_nms dtype mismatch when Hugging Face
++    SAM mask-generation runs in float16 on MPS/CUDA (float32 boxes vs float16 scores).
++    """
++    try:
++        import torchvision.ops as tv_ops
++        import torchvision.ops.boxes as tv_boxes
++    except ImportError:
++        return
++    if getattr(tv_ops.nms, "_sampart3d_dtype_patched", False):
++        return
++    orig_nms = tv_ops.nms
++
++    def _safe_nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float):
++        if boxes.dtype != scores.dtype:
++            scores = scores.to(boxes.dtype)
++        return orig_nms(boxes, scores, iou_threshold)
++
++    _safe_nms._sampart3d_dtype_patched = True  # type: ignore[attr-defined]
++    tv_ops.nms = _safe_nms
++    tv_boxes.nms = _safe_nms
++
 diff --git a/pointcept/models/utils/structure.py b/pointcept/models/utils/structure.py
 index b1f811a..cea014a 100644
 --- a/pointcept/models/utils/structure.py
