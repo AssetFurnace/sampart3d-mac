@@ -79,7 +79,7 @@ def test_mlx_compiled_train_step():
     state = [heads.state, opt.state]
 
     def loss_fn(model, pt, org, sc):
-        out = model.forward_pair(pt, org, sc)
+        out = model.forward_pair(pt, org, sc, use_bf16=True)
         return mx.mean(out * out)
 
     lg = mnn.value_and_grad(heads, loss_fn)

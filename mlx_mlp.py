@@ -62,7 +62,13 @@ if MLX_AVAILABLE:
             layers.append(mnn.Linear(d, out_dim))
             self.layers = layers
 
-        def __call__(self, x: mx.array) -> mx.array:
+        def __call__(self, x: mx.array, use_bf16: bool = False) -> mx.array:
+            if use_bf16:
+                x = x.astype(mx.bfloat16)
+                for layer in self.layers[:-1]:
+                    x = mnn.relu(x @ layer.weight.astype(mx.bfloat16).T + layer.bias.astype(mx.bfloat16))
+                last = self.layers[-1]
+                return (x @ last.weight.astype(mx.bfloat16).T + last.bias.astype(mx.bfloat16)).astype(mx.float32)
             for layer in self.layers[:-1]:
                 x = mnn.relu(layer(x))
             return self.layers[-1](x)
@@ -84,11 +90,12 @@ if MLX_AVAILABLE:
             pt_feat: mx.array,
             org_feat: mx.array,
             norm_scale: mx.array,
+            use_bf16: bool = False,
         ) -> mx.array:
-            inst = self.instance_net(mx.concatenate([pt_feat, norm_scale], axis=-1))
+            inst = self.instance_net(mx.concatenate([pt_feat, norm_scale], axis=-1), use_bf16=use_bf16)
             inst = inst / (mx.linalg.norm(inst, axis=-1, keepdims=True) + 1e-5)
 
-            pos = self.pos_net(mx.concatenate([org_feat, norm_scale], axis=-1))
+            pos = self.pos_net(mx.concatenate([org_feat, norm_scale], axis=-1), use_bf16=use_bf16)
             pos = pos / (mx.linalg.norm(pos, axis=-1, keepdims=True) + 1e-5)
             return inst + pos
 
@@ -214,6 +221,7 @@ def train_mlp_mlx(
     margin: float = 1.0,
     max_grouping_scale: float = 2.0,
     use_hierarchy_losses: bool = True,
+    use_bf16: bool = True,
     seed: int = 0,
 ) -> float:
     """
@@ -249,7 +257,12 @@ def train_mlp_mlx(
 
     def _pairwise_l2(x: mx.array) -> mx.array:
         sq = mx.sum(x * x, axis=-1)
-        d2 = sq[:, :, None] + sq[:, None, :] - 2.0 * mx.matmul(x, mx.swapaxes(x, 1, 2))
+        if use_bf16:
+            x_bf = x.astype(mx.bfloat16)
+            dot = mx.matmul(x_bf, mx.swapaxes(x_bf, 1, 2)).astype(mx.float32)
+        else:
+            dot = mx.matmul(x, mx.swapaxes(x, 1, 2))
+        d2 = sq[:, :, None] + sq[:, None, :] - 2.0 * dot
         return mx.sqrt(mx.maximum(d2, 1e-12))
 
     def loss_fn(model, mapping, mask_ids, norm_scale, norm_larger):
@@ -274,14 +287,14 @@ def train_mlp_mlx(
         pos_denom = mx.maximum(pos_sum, 1.0)
         neg_denom = mx.maximum(neg_sum, 1.0)
 
-        inst_base = model.forward_pair(pt_feat, org_feat, norm_scale).reshape(B, P, -1)
+        inst_base = model.forward_pair(pt_feat, org_feat, norm_scale, use_bf16=use_bf16).reshape(B, P, -1)
         dist_base = _pairwise_l2(inst_base)
         loss_1 = mx.sum(dist_base * pos_f) / pos_denom
         loss_3 = mx.sum(mx.maximum(margin - dist_base, 0.0) * neg_f) / neg_denom
 
         total = loss_1 * w_pos + loss_3 * w_neg
         if use_hierarchy_losses:
-            inst_hi = model.forward_pair(pt_feat, org_feat, norm_larger).reshape(B, P, -1)
+            inst_hi = model.forward_pair(pt_feat, org_feat, norm_larger, use_bf16=use_bf16).reshape(B, P, -1)
             dist_hi = _pairwise_l2(inst_hi)
             loss_2 = mx.sum(dist_hi * pos_f) / pos_denom
             total = total + loss_2 * w_pos

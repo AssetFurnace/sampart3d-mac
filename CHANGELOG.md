@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Enable mixed-precision `bfloat16` matmuls (with `float32` master weights + loss) in `mlx_mlp.py` (~38% faster MLX MLP loop on Apple Silicon M5: `4.97s -> 3.60s` per 50 iters).
 - Gemini Neon: Update `README.md` with verified MLX + `--fast` Paladin benchmark (`3.9 min` core total, matching A40 `4.2 min`).
 - Gemini Neon: Enable multi-core `n_jobs=-1` for `sklearn.cluster.HDBSCAN` (with clean fallback for `cuML` on CUDA).
 - Gemini Neon: Pass `inputs=state, outputs=state` to `mx.compile` in `mlx_mlp.py` and add compiled `train_step` unit test in `tests/test_mlx_mlp.py`.
