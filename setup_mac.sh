@@ -56,7 +56,7 @@ fi
 
 echo "=== 3. Create Python 3.11 venv & install Mac-compatible packages (no CUDA/Blender deps) ==="
 PACKAGES=(
-  torch torchvision
+  torch torchvision mlx
   numpy scipy scikit-learn trimesh Pillow matplotlib addict timm
   transformers huggingface_hub opencv-python-headless einops
   yapf termcolor tensorboardX moderngl

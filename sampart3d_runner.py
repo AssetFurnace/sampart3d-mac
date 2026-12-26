@@ -47,6 +47,11 @@ from pointcept.datasets.dataset_render_16views import SAMPart3DDataset16Views
 from pointcept.models.SAMPart3D import SAMPart3D
 from pointcept.models.utils.mps_compat import get_device, knn_query
 from render_16views import render_16views
+try:
+    from mlx_mlp import MLX_AVAILABLE, train_mlp_mlx
+except ImportError:
+    MLX_AVAILABLE = False
+    train_mlp_mlx = None
 
 
 DEFAULT_PTV3_REPO = "yhyang-myron/SAMPart3D"
@@ -304,6 +309,7 @@ def segment_mesh(
     sam_model: str = DEFAULT_SAM_MODEL,
     device: Optional[str] = None,
     renders_dir: Optional[Union[str, Path]] = None,
+    use_mlx: bool = True,
 ) -> dict:
     """
     End-to-end SAMPart3D segmentation on a single mesh (.glb / .obj / .ply).
@@ -364,49 +370,77 @@ def segment_mesh(
 
     # 3. Build model + run PTv3 once + train per-object MLP
     t0 = time.perf_counter()
-    print(f"[3/4] Running PTv3-object + training MLP ({iters} iters) on {dev}...")
+    mlp_backend = "mlx" if (use_mlx and dev.type == "mps" and MLX_AVAILABLE) else str(dev)
+    print(f"[3/4] Running PTv3-object ({dev}) + training MLP ({iters} iters, backend={mlp_backend})...")
     model = _build_model(dev, ptv3_ckpt=ptv3_ckpt)
     model.scale_statistics = nn.Parameter(
         dataset.scale_3d_statistics.to(dev), requires_grad=False
     )
     model.quantile_transformer = _make_quantile_func(dataset.scale_3d_statistics)
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=1e-4, weight_decay=1e-8)
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=1e-4,
-        total_steps=iters,
-        pct_start=0.1,
-        anneal_strategy="cos",
-        div_factor=10.0,
-        final_div_factor=10.0,
-    )
-
     t_ptv3 = 0.0
-    for step in range(iters):
-        model.train()
-        t_step = time.perf_counter()
-        loss_dict = model(dataset.get_data(0))
-        if step == 0:
-            t_ptv3 = time.perf_counter() - t_step
-            print(f"  PTv3-object forward + iter 0: {t_ptv3:.2f}s")
-        loss = loss_dict["instance_loss"]
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-        scheduler.step()
+    if mlp_backend == "mlx":
+        # Run PTv3-object once on MPS, then free MPS cache and run compiled MLX MLP
+        t_p = time.perf_counter()
+        data_dict = {
+            k: (v.float().to(dev) if (isinstance(v, torch.Tensor) and v.dtype == torch.float64) else (v.to(dev) if isinstance(v, torch.Tensor) else v))
+            for k, v in dataset.object.items()
+        }
+        data_dict["grid_size"] = 0.01
+        with torch.no_grad():
+            model.backbone.eval()
+            model.init_feat = model.backbone(data_dict).feat.detach()
+            del model.backbone
+        if dev.type == "mps":
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+        t_ptv3 = time.perf_counter() - t_p
+        print(f"  PTv3-object forward: {t_ptv3:.2f}s")
+        train_mlp_mlx(
+            model,
+            dataset,
+            iters=iters,
+            lr=1e-4,
+            weight_decay=1e-8,
+            max_grouping_scale=2.0,
+            use_hierarchy_losses=True,
+        )
+    else:
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(trainable_params, lr=1e-4, weight_decay=1e-8)
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=1e-4,
+            total_steps=iters,
+            pct_start=0.1,
+            anneal_strategy="cos",
+            div_factor=10.0,
+            final_div_factor=10.0,
+        )
 
-        if step % 50 == 0 or step == iters - 1:
-            print(
-                f"  iter {step:4d}/{iters} | loss={loss.item():.4f} "
-                f"(pos={loss_dict['instance_loss_1'].item():.3f}, "
-                f"hier={loss_dict['instance_loss_2'].item():.3f}, "
-                f"neg={loss_dict['instance_loss_3'].item():.3f})"
-            )
+        for step in range(iters):
+            model.train()
+            t_step = time.perf_counter()
+            loss_dict = model(dataset.get_data(0))
+            if step == 0:
+                t_ptv3 = time.perf_counter() - t_step
+                print(f"  PTv3-object forward + iter 0: {t_ptv3:.2f}s")
+            loss = loss_dict["instance_loss"]
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+
+            if step % 50 == 0 or step == iters - 1:
+                print(
+                    f"  iter {step:4d}/{iters} | loss={loss.item():.4f} "
+                    f"(pos={loss_dict['instance_loss_1'].item():.3f}, "
+                    f"hier={loss_dict['instance_loss_2'].item():.3f}, "
+                    f"neg={loss_dict['instance_loss_3'].item():.3f})"
+                )
 
     t_mlp = time.perf_counter() - t0
-    print(f"  PTv3 + MLP ({iters} iters): {t_mlp:.1f}s")
+    print(f"  PTv3 + MLP ({iters} iters, {mlp_backend}): {t_mlp:.1f}s")
 
     # Save MLP checkpoint + init_feat so re-clustering new scales takes seconds
     model_dir = out_dir / "model"
@@ -435,6 +469,7 @@ def segment_mesh(
 
     timing = {
         "device": str(dev),
+        "mlp_backend": mlp_backend,
         "mesh": str(mesh_path),
         "num_faces": int(len(mesh.faces)),
         "sam_model": sam_model,
@@ -536,6 +571,11 @@ def main():
         help="Override device (mps / cuda / cpu; default: auto)",
     )
     parser.add_argument(
+        "--no-mlx",
+        action="store_true",
+        help="Disable Apple MLX MLP acceleration and use PyTorch MPS/CPU instead",
+    )
+    parser.add_argument(
         "--recluster",
         action="store_true",
         help="Skip rendering/SAM/training and re-cluster --out at --scales using saved model/mlp.pth",
@@ -554,6 +594,7 @@ def main():
             iters=args.iters,
             sam_model=args.sam_model,
             device=args.device,
+            use_mlx=(not args.no_mlx),
         )
 
 
