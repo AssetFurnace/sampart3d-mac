@@ -68,7 +68,40 @@ def test_mlx_to_torch_weight_parity():
     assert max_err < 1e-3, f"MLX->Torch weight parity failed: max_err={max_err}"
 
 
+def test_mlx_compiled_train_step():
+    from functools import partial
+    import mlx.nn as mnn
+    import mlx.optimizers as mopt
+
+    heads = _MLXSAMPart3DHeads(backbone_dim=16, pcd_feat_dim=9, output_dim=8, hidden=32)
+    opt = mopt.AdamW(learning_rate=1e-3)
+    mx.eval(heads.parameters())
+    state = [heads.state, opt.state]
+
+    def loss_fn(model, pt, org, sc):
+        out = model.forward_pair(pt, org, sc)
+        return mx.mean(out * out)
+
+    lg = mnn.value_and_grad(heads, loss_fn)
+
+    @partial(mx.compile, inputs=state, outputs=state)
+    def step(pt, org, sc):
+        loss, grads = lg(heads, pt, org, sc)
+        opt.update(heads, grads)
+        return loss
+
+    pt = mx.random.normal((32, 16))
+    org = mx.random.normal((32, 9))
+    sc = mx.random.normal((32, 1))
+    l0 = step(pt, org, sc)
+    mx.eval(state, l0)
+    l1 = step(pt, org, sc)
+    mx.eval(state, l1)
+    assert np.isfinite(float(l0)) and np.isfinite(float(l1))
+
+
 if __name__ == "__main__":
     test_quantile_lut_matches_sklearn()
     test_mlx_to_torch_weight_parity()
+    test_mlx_compiled_train_step()
     print("ALL MLX UNIT TESTS PASSED!")

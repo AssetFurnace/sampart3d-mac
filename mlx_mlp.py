@@ -9,6 +9,7 @@ then copies the trained weights back into the PyTorch SAMPart3D model so
 
 from __future__ import annotations
 
+from functools import partial
 import math
 import time
 from typing import Callable, Tuple
@@ -292,7 +293,7 @@ def train_mlp_mlx(
 
     state = [heads.state, optimizer.state]
 
-    @mx.compile
+    @partial(mx.compile, inputs=state, outputs=state)
     def train_step(mapping, mask_ids, norm_scale, norm_larger):
         (loss, parts), grads = loss_and_grad_fn(
             heads, mapping, mask_ids, norm_scale, norm_larger
