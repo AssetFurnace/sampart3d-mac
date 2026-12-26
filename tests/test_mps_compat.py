@@ -78,9 +78,55 @@ def test_pytorch_mlp_forward_backward():
     y.sum().backward()
 
 
+def test_batched_contrastive_loss_matches_kron():
+    torch.manual_seed(7)
+    B, P, D = 6, 16, 12
+    mask_id = torch.randint(-1, 4, (B * P,))
+    inst = torch.randn(B * P, D)
+    margin = 1.0
+
+    # Reference upstream kron formulation
+    l1 = mask_id.unsqueeze(1).expand(-1, B * P)
+    l2 = mask_id.unsqueeze(0).expand(B * P, -1)
+    pos_full = l1 == l2
+    neg_full = ~pos_full
+    bmask = torch.kron(torch.eye(B, dtype=torch.bool), torch.ones((P, P), dtype=torch.bool))
+    bmask = torch.triu(bmask, diagonal=0) * (l1 != -1) * (l2 != -1)
+    dmask = torch.eye(B * P, dtype=torch.bool)
+    pm = torch.where(pos_full * bmask * (~dmask))
+    nm = torch.where(neg_full * bmask)
+    ref_pos = torch.norm(inst[pm[0]] - inst[pm[1]], p=2, dim=-1).nan_to_num(0).mean()
+    ref_wpos = (pos_full * bmask * (~dmask)).sum() / bmask.sum()
+    ref_neg = F.relu(margin - torch.norm(inst[nm[0]] - inst[nm[1]], p=2, dim=-1)).nan_to_num(0).mean()
+    ref_wneg = (neg_full * bmask).sum() / bmask.sum()
+
+    # Batched (B, P, P) formulation
+    ids = mask_id.view(B, P)
+    valid = ids != -1
+    triu_inc = torch.triu(torch.ones((P, P), dtype=torch.bool), diagonal=0)
+    triu_strict = torch.triu(torch.ones((P, P), dtype=torch.bool), diagonal=1)
+    bm = triu_inc.unsqueeze(0) & valid.unsqueeze(2) & valid.unsqueeze(1)
+    same = ids.unsqueeze(2) == ids.unsqueeze(1)
+    pos_m = same & bm & triu_strict.unsqueeze(0)
+    neg_m = (~same) & bm
+    pi = torch.where(pos_m)
+    ni = torch.where(neg_m)
+    ib = inst.view(B, P, D)
+    new_pos = torch.norm(ib[pi[0], pi[1]] - ib[pi[0], pi[2]], p=2, dim=-1).nan_to_num(0).mean()
+    new_wpos = pos_m.sum() / bm.sum()
+    new_neg = F.relu(margin - torch.norm(ib[ni[0], ni[1]] - ib[ni[0], ni[2]], p=2, dim=-1)).nan_to_num(0).mean()
+    new_wneg = neg_m.sum() / bm.sum()
+
+    assert torch.allclose(ref_pos, new_pos, atol=1e-6)
+    assert torch.allclose(ref_wpos, new_wpos, atol=1e-6)
+    assert torch.allclose(ref_neg, new_neg, atol=1e-6)
+    assert torch.allclose(ref_wneg, new_wneg, atol=1e-6)
+
+
 if __name__ == "__main__":
     test_submconv3d_matches_dense_conv3d()
     test_segment_csr_reductions()
     test_knn_query_exact()
     test_pytorch_mlp_forward_backward()
+    test_batched_contrastive_loss_matches_kron()
     print("ALL UNIT TESTS PASSED!")
