@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Cast `float64` tensors to `float32` before `.to(mps)` in `dataset_render_16views.py` and `SAMPart3D.py` to avoid MPS float64 conversion errors.
 - Gemini Neon: Add one-command macOS wrapper scripts (`setup_mac.sh`, `run_mac.sh`) matching `squadgen-mac` conventions.
 - Gemini Neon: Add device-agnostic `sampart3d_runner.py` Python API & CLI (`segment_mesh`, `recluster_scales`, `download_weights`) supporting MPS, CUDA, and CPU with explicit `weights_dir` for standalone, Cloud, and local free app reuse.
 - Gemini Neon: Enable `float16` SAM mask generation on MPS/CUDA by default (`SAMPART3D_SAM_FP16`, configurable `SAMPART3D_SAM_POINTS_PER_SIDE`) and log SAM exceptions instead of silently swallowing them.

@@ -1,5 +1,5 @@
 diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
-index 4ed6e7f..3549c4a 100644
+index 4ed6e7f..31f4c92 100644
 --- a/pointcept/datasets/dataset_render_16views.py
 +++ b/pointcept/datasets/dataset_render_16views.py
 @@ -7,7 +7,10 @@ import torch
@@ -32,7 +32,7 @@ index 4ed6e7f..3549c4a 100644
          self.logger = get_root_logger()
  
          self.extent_scale = extent_scale
-@@ -128,7 +133,18 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -128,15 +133,27 @@ class SAMPart3DDataset16Views(Dataset):
              
  
      def prepare_meta_data(self, data_path=None):
@@ -52,9 +52,11 @@ index 4ed6e7f..3549c4a 100644
          pixel_level_keys_list = []
          scale_list = []
          group_cdf_list = []
-@@ -137,6 +153,7 @@ class SAMPart3DDataset16Views(Dataset):
+         depth_valid_list = []
+         mapping_list = []
          mapping_valid_list = []
-         object_org_coord = self.object_org_coord.to(self.device).contiguous().float()
+-        object_org_coord = self.object_org_coord.to(self.device).contiguous().float()
++        object_org_coord = self.object_org_coord.float().to(self.device).contiguous()
          obj_offset = torch.tensor(object_org_coord.shape[0]).to(self.device)
 +        _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
  
@@ -94,7 +96,8 @@ index 4ed6e7f..3549c4a 100644
              depth_valid = torch.tensor(depth < 65500.0)
              org_points = gen_pcd(depth, c2w_opengl, camera_angle_x)
              org_points = torch.from_numpy(org_points)
-             points_tensor = org_points.to(self.device).contiguous().float()
+-            points_tensor = org_points.to(self.device).contiguous().float()
++            points_tensor = org_points.float().to(self.device).contiguous()
              offset = torch.tensor(points_tensor.shape[0]).to(self.device)
 -            indices, distances = pointops.knn_query(1, object_org_coord, obj_offset, points_tensor, offset)
 +            indices, distances = _knn(1, object_org_coord, obj_offset, points_tensor, offset)
@@ -596,7 +599,7 @@ index f77fb79..f5849da 100644
                  embed_channels,
                  kernel_size=5,
 diff --git a/pointcept/models/SAMPart3D.py b/pointcept/models/SAMPart3D.py
-index a54166d..bf0482f 100644
+index a54166d..510810d 100644
 --- a/pointcept/models/SAMPart3D.py
 +++ b/pointcept/models/SAMPart3D.py
 @@ -2,7 +2,10 @@ from addict import Dict
@@ -845,7 +848,7 @@ index a54166d..bf0482f 100644
          total_loss += instance_loss_3 * loss_weight_neg
  
  
-@@ -192,14 +225,15 @@ class SAMPart3D(nn.Module):
+@@ -192,14 +225,19 @@ class SAMPart3D(nn.Module):
          return loss_dict
      
      def forward(self, input_dict):
@@ -855,11 +858,15 @@ index a54166d..bf0482f 100644
              if isinstance(v, torch.Tensor):
 -                input_dict[k] = v.cuda()
 -                # print(k, v.shape)
++                if dev.type == "mps" and v.dtype == torch.float64:
++                    v = v.float()
 +                input_dict[k] = v.to(dev)
          data_dict = input_dict["obj"]
          for k, v in data_dict.items():
              if isinstance(v, torch.Tensor):
 -                data_dict[k] = v.cuda()
++                if dev.type == "mps" and v.dtype == torch.float64:
++                    v = v.float()
 +                data_dict[k] = v.to(dev)
          data_dict["grid_size"] = 0.01
          if self.training:
