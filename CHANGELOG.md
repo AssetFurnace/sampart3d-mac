@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Add one-command macOS wrapper scripts (`setup_mac.sh`, `run_mac.sh`) matching `squadgen-mac` conventions.
 - Gemini Neon: Add device-agnostic `sampart3d_runner.py` Python API & CLI (`segment_mesh`, `recluster_scales`, `download_weights`) supporting MPS, CUDA, and CPU with explicit `weights_dir` for standalone, Cloud, and local free app reuse.
 - Gemini Neon: Enable `float16` SAM mask generation on MPS/CUDA by default (`SAMPART3D_SAM_FP16`, configurable `SAMPART3D_SAM_POINTS_PER_SIDE`) and log SAM exceptions instead of silently swallowing them.
 - Gemini Neon: Optimize `SAMPart3D.get_loss` by replacing the `(B*P, B*P)` `torch.kron` mask with a mathematically identical batched `(B, P, P)` block mask (90x less memory & pair compute) and reusing `instance_base` across `loss_1` and `loss_3` (33% fewer MLP passes); verified `< 1e-6` parity in `tests/test_mps_compat.py`.
