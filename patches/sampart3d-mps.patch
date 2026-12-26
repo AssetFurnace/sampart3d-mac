@@ -1,5 +1,5 @@
 diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
-index 4ed6e7f..9648266 100644
+index 4ed6e7f..3549c4a 100644
 --- a/pointcept/datasets/dataset_render_16views.py
 +++ b/pointcept/datasets/dataset_render_16views.py
 @@ -7,7 +7,10 @@ import torch
@@ -32,17 +32,27 @@ index 4ed6e7f..9648266 100644
          self.logger = get_root_logger()
  
          self.extent_scale = extent_scale
-@@ -128,7 +133,8 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -128,7 +133,18 @@ class SAMPart3DDataset16Views(Dataset):
              
  
      def prepare_meta_data(self, data_path=None):
 -        SAM_model = pipeline("mask-generation", model="facebook/sam-vit-huge", device=self.device)
++        import inspect
 +        sam_device = 0 if self.device.type == "cuda" else str(self.device)
-+        SAM_model = pipeline("mask-generation", model=self.sam_model_id, device=sam_device)
++        pipe_kwargs = dict(model=self.sam_model_id, device=sam_device)
++        use_fp16 = os.environ.get("SAMPART3D_SAM_FP16", "1") != "0" and self.device.type in ("cuda", "mps")
++        if use_fp16:
++            sig = inspect.signature(pipeline).parameters
++            if "dtype" in sig:
++                pipe_kwargs["dtype"] = torch.float16
++            else:
++                pipe_kwargs["torch_dtype"] = torch.float16
++        SAM_model = pipeline("mask-generation", **pipe_kwargs)
++        sam_points_per_side = int(os.environ.get("SAMPART3D_SAM_POINTS_PER_SIDE", "32"))
          pixel_level_keys_list = []
          scale_list = []
          group_cdf_list = []
-@@ -137,6 +143,7 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -137,6 +153,7 @@ class SAMPart3DDataset16Views(Dataset):
          mapping_valid_list = []
          object_org_coord = self.object_org_coord.to(self.device).contiguous().float()
          obj_offset = torch.tensor(object_org_coord.shape[0]).to(self.device)
@@ -50,7 +60,7 @@ index 4ed6e7f..9648266 100644
  
          camera_angle_x = self.meta_data['camera_angle_x']
          for i, c2w_opengl in enumerate(self.meta_data["transforms"]):
-@@ -144,29 +151,41 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -144,37 +161,50 @@ class SAMPart3DDataset16Views(Dataset):
              c2w_opengl = np.array(c2w_opengl)
              self.logger.info(f"Processing frame_{i}")
              rgb_path = join(self.data_root, f"render_{i:04d}.webp")
@@ -98,7 +108,18 @@ index 4ed6e7f..9648266 100644
              mapping_valid = mapping != -1
  
              # Calculate groups 
-@@ -259,7 +278,7 @@ class SAMPart3DDataset16Views(Dataset):
+             try:
+-                masks = SAM_model(img, points_per_side=32, pred_iou_thresh=0.9, stability_score_thresh=0.9)
++                masks = SAM_model(img, points_per_side=sam_points_per_side, pred_iou_thresh=0.9, stability_score_thresh=0.9)
+                 masks = masks['masks']
+                 masks = sorted(masks, key=lambda x: x.sum())
+-            except:
++            except Exception as exc:
++                self.logger.warning(f"SAM mask generation failed on frame_{i}: {exc}")
+                 masks = []
+ 
+             # mask filter
+@@ -259,7 +289,7 @@ class SAMPart3DDataset16Views(Dataset):
          # ignore erode
          eroded_masks = torch.conv2d(
              all_masks.unsqueeze(1).float(),
@@ -107,7 +128,7 @@ index 4ed6e7f..9648266 100644
              padding=1,
          )
          eroded_masks = (eroded_masks >= 5).squeeze(1)  # (num_masks, H, W)
-@@ -347,8 +366,10 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -347,8 +377,10 @@ class SAMPart3DDataset16Views(Dataset):
          return pixel_mask_array
  
      def get_data_list(self):
