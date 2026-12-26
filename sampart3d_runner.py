@@ -307,6 +307,7 @@ def segment_mesh(
     pixels_per_image: int = 256,
     batch_size: int = 90,
     sam_model: str = DEFAULT_SAM_MODEL,
+    sam_points_per_side: int = 32,
     device: Optional[str] = None,
     renders_dir: Optional[Union[str, Path]] = None,
     use_mlx: bool = True,
@@ -318,6 +319,7 @@ def segment_mesh(
     dev = get_device(device)
     os.environ["SAMPART3D_DEVICE"] = str(dev)
     os.environ["SAMPART3D_SAM_MODEL"] = sam_model
+    os.environ["SAMPART3D_SAM_POINTS_PER_SIDE"] = str(int(sam_points_per_side))
 
     mesh_path = Path(mesh_path).resolve()
     out_dir = Path(out_dir).resolve()
@@ -473,6 +475,7 @@ def segment_mesh(
         "mesh": str(mesh_path),
         "num_faces": int(len(mesh.faces)),
         "sam_model": sam_model,
+        "sam_points_per_side": int(sam_points_per_side),
         "iters": iters,
         "render_16views_s": round(t_render, 2),
         "sam_and_mapping_s": round(t_sam, 2),
@@ -566,6 +569,17 @@ def main():
         help="Hugging Face SAM model ID (default: facebook/sam-vit-huge)",
     )
     parser.add_argument(
+        "--sam-points",
+        type=int,
+        default=32,
+        help="SAM grid points_per_side (32=default quality, 24=~44%% fewer decoder passes)",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Fast preset: sets --sam-points 24 (keeps sam-vit-huge quality with ~40%% faster SAM)",
+    )
+    parser.add_argument(
         "--device",
         default=None,
         help="Override device (mps / cuda / cpu; default: auto)",
@@ -586,6 +600,7 @@ def main():
     else:
         if not args.mesh:
             parser.error("mesh is required unless --recluster is passed")
+        sam_pts = 24 if args.fast and args.sam_points == 32 else args.sam_points
         segment_mesh(
             mesh_path=args.mesh,
             out_dir=args.out,
@@ -593,6 +608,7 @@ def main():
             scales=args.scales,
             iters=args.iters,
             sam_model=args.sam_model,
+            sam_points_per_side=sam_pts,
             device=args.device,
             use_mlx=(not args.no_mlx),
         )
