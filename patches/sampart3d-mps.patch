@@ -616,7 +616,7 @@ index f77fb79..f5849da 100644
                  embed_channels,
                  kernel_size=5,
 diff --git a/pointcept/models/SAMPart3D.py b/pointcept/models/SAMPart3D.py
-index a54166d..510810d 100644
+index a54166d..98b94dc 100644
 --- a/pointcept/models/SAMPart3D.py
 +++ b/pointcept/models/SAMPart3D.py
 @@ -2,7 +2,10 @@ from addict import Dict
@@ -717,7 +717,7 @@ index a54166d..510810d 100644
  
          if freeze_backbone:
              for name, param in self.named_parameters():
-@@ -106,31 +126,34 @@ class SAMPart3D(nn.Module):
+@@ -106,52 +126,62 @@ class SAMPart3D(nn.Module):
          margin = 1.0
  
          ####################################################################################
@@ -768,15 +768,21 @@ index a54166d..510810d 100644
 +        pos_mask = same_id & block_mask & triu_strict.unsqueeze(0)
 +        neg_mask = (~same_id) & block_mask
 +
-+        pos_idx = torch.where(pos_mask)
-+        neg_idx = torch.where(neg_mask)
 +        block_sum = block_mask.sum()
-+        loss_weight_pos = pos_mask.sum() / block_sum
-+        loss_weight_neg = neg_mask.sum() / block_sum
++        pos_sum = pos_mask.sum()
++        neg_sum = neg_mask.sum()
++        loss_weight_pos = pos_sum / block_sum
++        loss_weight_neg = neg_sum / block_sum
          scale = input_dict["scale"].view(-1, 1)
  
++        def _pairwise_l2(x: torch.Tensor) -> torch.Tensor:
++            # x: (B, P, D) -> (B, P, P) via single bmm (avoids ~6 GB/iter pair gathers)
++            sq = (x * x).sum(dim=-1)
++            d2 = sq.unsqueeze(2) + sq.unsqueeze(1) - 2.0 * torch.bmm(x, x.transpose(1, 2))
++            return torch.sqrt(d2.clamp_min(1e-12))
++
          ####################################################################################
-@@ -138,20 +161,23 @@ class SAMPart3D(nn.Module):
+         # Grouping supervision
          ####################################################################################
          total_loss = 0
  
@@ -796,15 +802,13 @@ index a54166d..510810d 100644
 +            point_orgfeat_mapping, scale
 +        )
 +        inst_b = instance_base.view(num_chunks, chunk_size, -1)
-+        instance_loss_1 = (
-+            torch.norm(
-+                inst_b[pos_idx[0], pos_idx[1]] - inst_b[pos_idx[0], pos_idx[2]],
-+                p=2,
-+                dim=-1,
-+            )
-+            .nan_to_num(0)
-+            .mean()
-+        )
++        pos_f = pos_mask.to(inst_b.dtype)
++        neg_f = neg_mask.to(inst_b.dtype)
++        pos_denom = pos_f.sum().clamp_min(1.0)
++        neg_denom = neg_f.sum().clamp_min(1.0)
++
++        dist_base = _pairwise_l2(inst_b)
++        instance_loss_1 = (dist_base * pos_f).sum() / pos_denom
          total_loss += instance_loss_1 * loss_weight_pos
  
 -        # 2. If (A, s_A) and (A', s_A) in same group, then also supervise them to be similar at s > s_A
@@ -812,7 +816,7 @@ index a54166d..510810d 100644
          if self.use_hierarchy_losses:
              scale_diff = torch.max(
                  torch.zeros_like(scale), (self.max_grouping_scale - scale)
-@@ -159,28 +185,35 @@ class SAMPart3D(nn.Module):
+@@ -159,28 +189,16 @@ class SAMPart3D(nn.Module):
              larger_scale = scale + scale_diff * torch.rand(
                  size=(1,), device=scale.device
              )
@@ -828,16 +832,8 @@ index a54166d..510810d 100644
 +                point_orgfeat_mapping, larger_scale
 +            )
 +            inst_hi_b = instance_hi.view(num_chunks, chunk_size, -1)
-+            instance_loss_2 = (
-+                torch.norm(
-+                    inst_hi_b[pos_idx[0], pos_idx[1]]
-+                    - inst_hi_b[pos_idx[0], pos_idx[2]],
-+                    p=2,
-+                    dim=-1,
-+                )
-+                .nan_to_num(0)
-+                .mean()
-+            )
++            dist_hi = _pairwise_l2(inst_hi_b)
++            instance_loss_2 = (dist_hi * pos_f).sum() / pos_denom
              total_loss += instance_loss_2 * loss_weight_pos
  
 -        # 3. Also supervising A, B to be dissimilar at scales s_A, s_B respectively seems to help.
@@ -846,26 +842,18 @@ index a54166d..510810d 100644
 -        instance = instance + pose_emb
 -        # instance = instance.float()
 -        mask = torch.where(mask_full_negative * block_mask)
-+        # 3. Supervise A, B to be dissimilar at scales s_A, s_B (reuses instance_base)
-         instance_loss_3 = (
-             F.relu(
+-        instance_loss_3 = (
+-            F.relu(
 -                margin - torch.norm(instance[mask[0]] - instance[mask[1]], p=2, dim=-1)
-+                margin
-+                - torch.norm(
-+                    inst_b[neg_idx[0], neg_idx[1]] - inst_b[neg_idx[0], neg_idx[2]],
-+                    p=2,
-+                    dim=-1,
-+                )
-             )
+-            )
 -        ).nan_to_num(0).mean()
 -        loss_weight_neg = torch.sum(mask_full_negative * block_mask) / torch.sum(block_mask)
-+            .nan_to_num(0)
-+            .mean()
-+        )
++        # 3. Supervise A, B to be dissimilar at scales s_A, s_B (reuses dist_base)
++        instance_loss_3 = (F.relu(margin - dist_base) * neg_f).sum() / neg_denom
          total_loss += instance_loss_3 * loss_weight_neg
  
  
-@@ -192,14 +225,19 @@ class SAMPart3D(nn.Module):
+@@ -192,14 +210,19 @@ class SAMPart3D(nn.Module):
          return loss_dict
      
      def forward(self, input_dict):

@@ -100,7 +100,7 @@ def test_batched_contrastive_loss_matches_kron():
     ref_neg = F.relu(margin - torch.norm(inst[nm[0]] - inst[nm[1]], p=2, dim=-1)).nan_to_num(0).mean()
     ref_wneg = (neg_full * bmask).sum() / bmask.sum()
 
-    # Batched (B, P, P) formulation
+    # Batched (B, P, P) bmm formulation
     ids = mask_id.view(B, P)
     valid = ids != -1
     triu_inc = torch.triu(torch.ones((P, P), dtype=torch.bool), diagonal=0)
@@ -109,17 +109,19 @@ def test_batched_contrastive_loss_matches_kron():
     same = ids.unsqueeze(2) == ids.unsqueeze(1)
     pos_m = same & bm & triu_strict.unsqueeze(0)
     neg_m = (~same) & bm
-    pi = torch.where(pos_m)
-    ni = torch.where(neg_m)
     ib = inst.view(B, P, D)
-    new_pos = torch.norm(ib[pi[0], pi[1]] - ib[pi[0], pi[2]], p=2, dim=-1).nan_to_num(0).mean()
+    sq = (ib * ib).sum(dim=-1)
+    dist = torch.sqrt((sq.unsqueeze(2) + sq.unsqueeze(1) - 2.0 * torch.bmm(ib, ib.transpose(1, 2))).clamp_min(1e-12))
+    pos_f = pos_m.to(ib.dtype)
+    neg_f = neg_m.to(ib.dtype)
+    new_pos = (dist * pos_f).sum() / pos_f.sum().clamp_min(1.0)
     new_wpos = pos_m.sum() / bm.sum()
-    new_neg = F.relu(margin - torch.norm(ib[ni[0], ni[1]] - ib[ni[0], ni[2]], p=2, dim=-1)).nan_to_num(0).mean()
+    new_neg = (F.relu(margin - dist) * neg_f).sum() / neg_f.sum().clamp_min(1.0)
     new_wneg = neg_m.sum() / bm.sum()
 
-    assert torch.allclose(ref_pos, new_pos, atol=1e-6)
+    assert torch.allclose(ref_pos, new_pos, atol=1e-5)
     assert torch.allclose(ref_wpos, new_wpos, atol=1e-6)
-    assert torch.allclose(ref_neg, new_neg, atol=1e-6)
+    assert torch.allclose(ref_neg, new_neg, atol=1e-5)
     assert torch.allclose(ref_wneg, new_wneg, atol=1e-6)
 
 
