@@ -1,0 +1,1220 @@
+diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
+index 4ed6e7f..9648266 100644
+--- a/pointcept/datasets/dataset_render_16views.py
++++ b/pointcept/datasets/dataset_render_16views.py
+@@ -7,7 +7,10 @@ import torch
+ import trimesh
+ import json
+ import cv2
+-import pointops
++try:
++    import pointops
++except ImportError:
++    pointops = None
+ from copy import deepcopy
+ from torch.utils.data import Dataset
+ from collections.abc import Sequence
+@@ -16,6 +19,7 @@ from PIL import Image
+ 
+ from pointcept.utils.logger import get_root_logger
+ from pointcept.utils.cache import shared_dict
++from pointcept.models.utils.mps_compat import get_device, knn_query as _knn_query_fallback
+ from .builder import DATASETS
+ from .transform import Compose, TRANSFORMS
+ from .sampart3d_util import *
+@@ -47,7 +51,8 @@ class SAMPart3DDataset16Views(Dataset):
+         self.split = split
+         self.pixels_per_image = pixels_per_image
+         self.batch_size = batch_size
+-        self.device = 'cuda'
++        self.device = get_device()
++        self.sam_model_id = os.environ.get("SAMPART3D_SAM_MODEL", "facebook/sam-vit-huge")
+         self.logger = get_root_logger()
+ 
+         self.extent_scale = extent_scale
+@@ -128,7 +133,8 @@ class SAMPart3DDataset16Views(Dataset):
+             
+ 
+     def prepare_meta_data(self, data_path=None):
+-        SAM_model = pipeline("mask-generation", model="facebook/sam-vit-huge", device=self.device)
++        sam_device = 0 if self.device.type == "cuda" else str(self.device)
++        SAM_model = pipeline("mask-generation", model=self.sam_model_id, device=sam_device)
+         pixel_level_keys_list = []
+         scale_list = []
+         group_cdf_list = []
+@@ -137,6 +143,7 @@ class SAMPart3DDataset16Views(Dataset):
+         mapping_valid_list = []
+         object_org_coord = self.object_org_coord.to(self.device).contiguous().float()
+         obj_offset = torch.tensor(object_org_coord.shape[0]).to(self.device)
++        _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
+ 
+         camera_angle_x = self.meta_data['camera_angle_x']
+         for i, c2w_opengl in enumerate(self.meta_data["transforms"]):
+@@ -144,29 +151,41 @@ class SAMPart3DDataset16Views(Dataset):
+             c2w_opengl = np.array(c2w_opengl)
+             self.logger.info(f"Processing frame_{i}")
+             rgb_path = join(self.data_root, f"render_{i:04d}.webp")
++            if not os.path.exists(rgb_path):
++                rgb_path = join(self.data_root, f"render_{i:04d}.png")
+             img = np.array(Image.open(rgb_path))
+             if img.shape[-1] == 4:
+                 mask_img = img[..., 3] == 0
+                 img[mask_img] = [255, 255, 255, 255]
+                 img = img[..., :3]
+                 img = Image.fromarray(img.astype('uint8'))
++            else:
++                mask_img = np.zeros(img.shape[:2], dtype=bool)
++                img = Image.fromarray(img.astype('uint8'))
+ 
+-            # Calculate mapping
+-            depth_path = join(self.data_root, f"depth_{i:04d}.exr")
+-            depth = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED)
+-            depth = depth[..., 0]
++            # Calculate mapping (support both .npy float32 depth and Blender .exr)
++            depth_npy_path = join(self.data_root, f"depth_{i:04d}.npy")
++            depth_exr_path = join(self.data_root, f"depth_{i:04d}.exr")
++            if os.path.exists(depth_npy_path):
++                depth = np.load(depth_npy_path).astype(np.float32)
++            else:
++                depth = cv2.imread(depth_exr_path, cv2.IMREAD_UNCHANGED)
++                if depth is None:
++                    raise RuntimeError(f"Failed to read depth file: {depth_exr_path}")
++                if depth.ndim == 3:
++                    depth = depth[..., 0]
+             depth_valid = torch.tensor(depth < 65500.0)
+             org_points = gen_pcd(depth, c2w_opengl, camera_angle_x)
+             org_points = torch.from_numpy(org_points)
+             points_tensor = org_points.to(self.device).contiguous().float()
+             offset = torch.tensor(points_tensor.shape[0]).to(self.device)
+-            indices, distances = pointops.knn_query(1, object_org_coord, obj_offset, points_tensor, offset)
++            indices, distances = _knn(1, object_org_coord, obj_offset, points_tensor, offset)
+             mapping = torch.zeros((depth.shape[0], depth.shape[1]), dtype=torch.int) - 1
+ 
+             # Create a mask where distances are less than 0.03
+             mask_dis = distances[..., 0] < 0.03
+             indices[~mask_dis] = -1
+-            mapping[depth_valid] = indices.cpu().flatten()
++            mapping[depth_valid] = indices.cpu().to(torch.int).flatten()
+             mapping_valid = mapping != -1
+ 
+             # Calculate groups 
+@@ -259,7 +278,7 @@ class SAMPart3DDataset16Views(Dataset):
+         # ignore erode
+         eroded_masks = torch.conv2d(
+             all_masks.unsqueeze(1).float(),
+-            torch.full((3, 3), 1.0).view(1, 1, 3, 3).to("cuda"),
++            torch.full((3, 3), 1.0, device=self.device).view(1, 1, 3, 3),
+             padding=1,
+         )
+         eroded_masks = (eroded_masks >= 5).squeeze(1)  # (num_masks, H, W)
+@@ -347,8 +366,10 @@ class SAMPart3DDataset16Views(Dataset):
+         return pixel_mask_array
+ 
+     def get_data_list(self):
+-        data_list = glob.glob(os.path.join(self.data_root, "*.exr"))
+-        return data_list
++        data_list = glob.glob(os.path.join(self.data_root, "depth_*.npy"))
++        if not data_list:
++            data_list = glob.glob(os.path.join(self.data_root, "*.exr"))
++        return sorted(data_list)
+ 
+     def get_data(self, idx):
+         indices = self.sample_pixel(self.mapping_valid, 512, 512).long().detach().cpu()
+diff --git a/pointcept/datasets/sampart3d_util.py b/pointcept/datasets/sampart3d_util.py
+index 0e11a17..67d9881 100644
+--- a/pointcept/datasets/sampart3d_util.py
++++ b/pointcept/datasets/sampart3d_util.py
+@@ -3,7 +3,10 @@ import trimesh
+ import os
+ import json
+ import math
+-import open3d as o3d
++try:
++    import open3d as o3d
++except ImportError:
++    o3d = None
+ import torch
+ 
+ 
+@@ -115,10 +118,16 @@ def save_point_cloud(coord, color=None, file_path="pc.ply", logger=None):
+     coord = np.array(coord)
+     if color is not None:
+         color = np.array(color)
+-    pcd = o3d.geometry.PointCloud()
+-    pcd.points = o3d.utility.Vector3dVector(coord)
+-    pcd.colors = o3d.utility.Vector3dVector(np.ones_like(coord) if color is None else color)
+-    o3d.io.write_point_cloud(file_path, pcd)
++    if o3d is not None:
++        pcd = o3d.geometry.PointCloud()
++        pcd.points = o3d.utility.Vector3dVector(coord)
++        pcd.colors = o3d.utility.Vector3dVector(np.ones_like(coord) if color is None else color)
++        o3d.io.write_point_cloud(file_path, pcd)
++    else:
++        c = np.ones_like(coord) if color is None else color
++        if c.max() <= 1.0:
++            c = np.clip(c * 255.0, 0, 255).astype(np.uint8)
++        trimesh.PointCloud(vertices=coord, colors=c).export(file_path)
+     if logger is not None:
+         logger.info(f"Save Point Cloud to: {file_path}")
+ 
+diff --git a/pointcept/engines/eval.py b/pointcept/engines/eval.py
+index c5ebea2..ddabf03 100644
+--- a/pointcept/engines/eval.py
++++ b/pointcept/engines/eval.py
+@@ -28,14 +28,23 @@ from sklearn.preprocessing import QuantileTransformer
+ from pointcept.utils.timer import Timer
+ 
+ TRAINERS = Registry("trainers")
+-from cuml.cluster.hdbscan import HDBSCAN
+-# from sklearn.cluster import HDBSCAN
+-import open3d as o3d
++try:
++    from cuml.cluster.hdbscan import HDBSCAN
++except ImportError:
++    from sklearn.cluster import HDBSCAN
++try:
++    import open3d as o3d
++except ImportError:
++    o3d = None
+ import matplotlib.colors as mcolors
+ import numpy as np
+ from collections import OrderedDict
+ import trimesh
+-import pointops
++try:
++    import pointops
++except ImportError:
++    pointops = None
++from pointcept.models.utils.mps_compat import get_device, knn_query as _knn_query_fallback
+ 
+ class TrainerBase:
+     def __init__(self) -> None:
+@@ -135,6 +144,7 @@ class Trainer(TrainerBase):
+         self.logger.info(f"Save path: {cfg.save_path}")
+         self.logger.info(f"Config:\n{cfg.pretty_text}")
+         self.logger.info("=> Building model ...")
++        self.device = get_device()
+         self.model = self.build_model()
+         self.logger.info("=> Building val dataset & dataloader ...")
+         self.train_loader = self.build_train_loader()
+@@ -155,7 +165,8 @@ class Trainer(TrainerBase):
+             if os.path.isfile(self.backbone_weight_path):
+                 checkpoint = torch.load(
+                     self.backbone_weight_path,
+-                    map_location=lambda storage, loc: storage.cuda(),
++                    map_location=self.device,
++                    weights_only=False,
+                 )
+                 weight = OrderedDict()
+                 for key, value in checkpoint["state_dict"].items():
+@@ -179,7 +190,8 @@ class Trainer(TrainerBase):
+         if self.cfg.weight and os.path.isfile(self.cfg.weight):
+             checkpoint = torch.load(
+                 self.cfg.weight,
+-                map_location=lambda storage, loc: storage.cuda(),
++                map_location=self.device,
++                weights_only=False,
+             )
+             load_state_info = self.model.load_state_dict(checkpoint["state_dict"], strict=False)
+             self.logger.info(f"Missing keys: {load_state_info[0]}")
+@@ -227,12 +239,13 @@ class Trainer(TrainerBase):
+                 if invalid_label_mask.sum() == len(invalid_label_mask):
+                     labels = np.zeros_like(labels)
+                 else:
+-                    coord = input_dict["obj"]["coord"].cuda().contiguous().float()
++                    _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
++                    coord = input_dict["obj"]["coord"].to(self.device).contiguous().float()
+                     valid_coord = coord[~invalid_label_mask]
+-                    valid_offset = torch.tensor(valid_coord.shape[0]).cuda()
++                    valid_offset = torch.tensor(valid_coord.shape[0], device=self.device)
+                     invalid_coord = coord[invalid_label_mask]
+-                    invalid_offset = torch.tensor(invalid_coord.shape[0]).cuda()
+-                    indices, distances = pointops.knn_query(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
++                    invalid_offset = torch.tensor(invalid_coord.shape[0], device=self.device)
++                    indices, distances = _knn(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
+                     indices = indices[:, 0].cpu().numpy()
+                     labels[invalid_label_mask] = labels[~invalid_label_mask][indices]
+ 
+@@ -245,10 +258,16 @@ class Trainer(TrainerBase):
+                 random_color.append(rgb_colors[i % len(rgb_colors)])
+             random_color.append(np.array([0, 0, 0]))
+             color = [random_color[i] for i in labels]
+-            pcd = o3d.geometry.PointCloud()
+-            pcd.points = o3d.utility.Vector3dVector(coord)
+-            pcd.colors = o3d.utility.Vector3dVector(color)
+-            o3d.io.write_point_cloud(save_path, pcd)
++            if o3d is not None:
++                pcd = o3d.geometry.PointCloud()
++                pcd.points = o3d.utility.Vector3dVector(coord)
++                pcd.colors = o3d.utility.Vector3dVector(color)
++                o3d.io.write_point_cloud(save_path, pcd)
++            else:
++                trimesh.PointCloud(
++                    vertices=coord,
++                    colors=np.clip(np.asarray(color) * 255.0, 0, 255).astype(np.uint8),
++                ).export(save_path)
+ 
+             labels = labels[pcd_inverse]
+ 
+@@ -272,12 +291,13 @@ class Trainer(TrainerBase):
+ 
+                 valid_mask = max_votes_labels != -1
+                 face_centroids = mesh.triangles_center
+-                coord = torch.tensor(face_centroids).cuda().contiguous().float()
++                _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
++                coord = torch.tensor(face_centroids, device=self.device).contiguous().float()
+                 valid_coord = coord[valid_mask]
+-                valid_offset = torch.tensor(valid_coord.shape[0]).cuda()
++                valid_offset = torch.tensor(valid_coord.shape[0], device=self.device)
+                 invalid_coord = coord[~valid_mask]
+-                invalid_offset = torch.tensor(invalid_coord.shape[0]).cuda()
+-                indices, distances = pointops.knn_query(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
++                invalid_offset = torch.tensor(invalid_coord.shape[0], device=self.device)
++                indices, distances = _knn(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
+                 # # the first column is the point itself
+                 # indices = indices[:, 1].cpu().numpy()
+                 indices = indices[:, 0].cpu().numpy()
+@@ -355,7 +375,7 @@ class Trainer(TrainerBase):
+         # logger.info(f"Model: \n{self.model}")
+         self.logger.info(f"Num params: {n_parameters}")
+         model = create_ddp_model(
+-            model.cuda(),
++            model.to(self.device),
+             broadcast_buffers=False,
+             find_unused_parameters=self.cfg.find_unused_parameters,
+         )
+@@ -403,5 +423,6 @@ class Trainer(TrainerBase):
+         return build_scheduler(self.cfg.scheduler, self.optimizer)
+ 
+     def build_scaler(self):
+-        scaler = torch.cuda.amp.GradScaler() if self.cfg.enable_amp else None
++        use_amp = self.cfg.enable_amp and self.device.type == "cuda"
++        scaler = torch.cuda.amp.GradScaler() if use_amp else None
+         return scaler
+diff --git a/pointcept/engines/hooks/evaluator.py b/pointcept/engines/hooks/evaluator.py
+index a9b06ef..cadec82 100644
+--- a/pointcept/engines/hooks/evaluator.py
++++ b/pointcept/engines/hooks/evaluator.py
+@@ -1,7 +1,10 @@
+ import numpy as np
+ import torch
+ import torch.distributed as dist
+-import pointops
++try:
++    import pointops
++except ImportError:
++    pointops = None
+ from uuid import uuid4
+ 
+ import pointcept.utils.comm as comm
+diff --git a/pointcept/engines/train.py b/pointcept/engines/train.py
+index 66964b7..db372bb 100644
+--- a/pointcept/engines/train.py
++++ b/pointcept/engines/train.py
+@@ -28,14 +28,23 @@ from sklearn.preprocessing import QuantileTransformer
+ from pointcept.utils.timer import Timer
+ 
+ TRAINERS = Registry("trainers")
+-from cuml.cluster.hdbscan import HDBSCAN
+-# from sklearn.cluster import HDBSCAN
+-import open3d as o3d
++try:
++    from cuml.cluster.hdbscan import HDBSCAN
++except ImportError:
++    from sklearn.cluster import HDBSCAN
++try:
++    import open3d as o3d
++except ImportError:
++    o3d = None
+ import matplotlib.colors as mcolors
+ import numpy as np
+ from collections import OrderedDict
+ import trimesh
+-import pointops
++try:
++    import pointops
++except ImportError:
++    pointops = None
++from pointcept.models.utils.mps_compat import get_device, knn_query as _knn_query_fallback
+ 
+ class TrainerBase:
+     def __init__(self) -> None:
+@@ -135,6 +144,7 @@ class Trainer(TrainerBase):
+         self.logger.info(f"Save path: {cfg.save_path}")
+         self.logger.info(f"Config:\n{cfg.pretty_text}")
+         self.logger.info("=> Building model ...")
++        self.device = get_device()
+         self.model = self.build_model()
+         self.logger.info("=> Building writer ...")
+         self.writer = self.build_writer()
+@@ -172,7 +182,8 @@ class Trainer(TrainerBase):
+                 if os.path.isfile(self.backbone_weight_path):
+                     checkpoint = torch.load(
+                         self.backbone_weight_path,
+-                        map_location=lambda storage, loc: storage.cuda(),
++                        map_location=self.device,
++                        weights_only=False,
+                     )
+                     weight = OrderedDict()
+                     for key, value in checkpoint["state_dict"].items():
+@@ -214,7 +225,7 @@ class Trainer(TrainerBase):
+                 
+                 # !!! optimizer
+                 self.optimizer.zero_grad()
+-                if self.cfg.enable_amp:
++                if self.cfg.enable_amp and self.scaler is not None:
+                     self.scaler.scale(loss).backward()
+                     self.scaler.step(self.optimizer)
+ 
+@@ -249,7 +260,8 @@ class Trainer(TrainerBase):
+         if self.cfg.weight and os.path.isfile(self.cfg.weight):
+             checkpoint = torch.load(
+                 self.cfg.weight,
+-                map_location=lambda storage, loc: storage.cuda(),
++                map_location=self.device,
++                weights_only=False,
+             )
+             load_state_info = self.model.load_state_dict(checkpoint["state_dict"])
+             self.logger.info(f"Missing keys: {load_state_info[0]}")
+@@ -295,12 +307,13 @@ class Trainer(TrainerBase):
+                 if invalid_label_mask.sum() == len(invalid_label_mask):
+                     labels = np.zeros_like(labels)
+                 else:
+-                    coord = input_dict["obj"]["coord"].cuda().contiguous().float()
++                    _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
++                    coord = input_dict["obj"]["coord"].to(self.device).contiguous().float()
+                     valid_coord = coord[~invalid_label_mask]
+-                    valid_offset = torch.tensor(valid_coord.shape[0]).cuda()
++                    valid_offset = torch.tensor(valid_coord.shape[0], device=self.device)
+                     invalid_coord = coord[invalid_label_mask]
+-                    invalid_offset = torch.tensor(invalid_coord.shape[0]).cuda()
+-                    indices, distances = pointops.knn_query(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
++                    invalid_offset = torch.tensor(invalid_coord.shape[0], device=self.device)
++                    indices, distances = _knn(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
+                     indices = indices[:, 0].cpu().numpy()
+                     labels[invalid_label_mask] = labels[~invalid_label_mask][indices]
+ 
+@@ -313,10 +326,16 @@ class Trainer(TrainerBase):
+                 random_color.append(rgb_colors[i % len(rgb_colors)])
+             random_color.append(np.array([0, 0, 0]))
+             color = [random_color[i] for i in labels]
+-            pcd = o3d.geometry.PointCloud()
+-            pcd.points = o3d.utility.Vector3dVector(coord)
+-            pcd.colors = o3d.utility.Vector3dVector(color)
+-            o3d.io.write_point_cloud(save_path, pcd)
++            if o3d is not None:
++                pcd = o3d.geometry.PointCloud()
++                pcd.points = o3d.utility.Vector3dVector(coord)
++                pcd.colors = o3d.utility.Vector3dVector(color)
++                o3d.io.write_point_cloud(save_path, pcd)
++            else:
++                trimesh.PointCloud(
++                    vertices=coord,
++                    colors=np.clip(np.asarray(color) * 255.0, 0, 255).astype(np.uint8),
++                ).export(save_path)
+ 
+             labels = labels[pcd_inverse]
+ 
+@@ -341,12 +360,13 @@ class Trainer(TrainerBase):
+ 
+                 valid_mask = max_votes_labels != -1
+                 face_centroids = mesh.triangles_center
+-                coord = torch.tensor(face_centroids).cuda().contiguous().float()
++                _knn = pointops.knn_query if (pointops is not None and self.device.type == "cuda") else _knn_query_fallback
++                coord = torch.tensor(face_centroids, device=self.device).contiguous().float()
+                 valid_coord = coord[valid_mask]
+-                valid_offset = torch.tensor(valid_coord.shape[0]).cuda()
++                valid_offset = torch.tensor(valid_coord.shape[0], device=self.device)
+                 invalid_coord = coord[~valid_mask]
+-                invalid_offset = torch.tensor(invalid_coord.shape[0]).cuda()
+-                indices, distances = pointops.knn_query(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
++                invalid_offset = torch.tensor(invalid_coord.shape[0], device=self.device)
++                indices, distances = _knn(1, valid_coord, valid_offset, invalid_coord, invalid_offset)
+                 # # the first column is the point itself
+                 # indices = indices[:, 1].cpu().numpy()
+                 indices = indices[:, 0].cpu().numpy()
+@@ -424,7 +444,7 @@ class Trainer(TrainerBase):
+         # logger.info(f"Model: \n{self.model}")
+         self.logger.info(f"Num params: {n_parameters}")
+         model = create_ddp_model(
+-            model.cuda(),
++            model.to(self.device),
+             broadcast_buffers=False,
+             find_unused_parameters=self.cfg.find_unused_parameters,
+         )
+@@ -471,7 +491,8 @@ class Trainer(TrainerBase):
+         return build_scheduler(self.cfg.scheduler, self.optimizer)
+ 
+     def build_scaler(self):
+-        scaler = torch.cuda.amp.GradScaler() if self.cfg.enable_amp else None
++        use_amp = self.cfg.enable_amp and self.device.type == "cuda"
++        scaler = torch.cuda.amp.GradScaler() if use_amp else None
+         return scaler
+ 
+ 
+diff --git a/pointcept/models/PTv3Object.py b/pointcept/models/PTv3Object.py
+index f77fb79..f5849da 100644
+--- a/pointcept/models/PTv3Object.py
++++ b/pointcept/models/PTv3Object.py
+@@ -3,8 +3,15 @@ from addict import Dict
+ import math
+ import torch
+ import torch.nn as nn
+-import spconv.pytorch as spconv
+-import torch_scatter
++import torch.nn.functional as F
++try:
++    import spconv.pytorch as spconv
++except ImportError:
++    spconv = None
++try:
++    import torch_scatter
++except ImportError:
++    torch_scatter = None
+ from timm.models.layers import DropPath
+ 
+ try:
+@@ -15,8 +22,15 @@ except ImportError:
+ from pointcept.models.builder import MODELS
+ from pointcept.models.utils.misc import offset2bincount
+ from pointcept.models.utils.structure import Point
++from pointcept.models.utils import mps_compat
+ from pointcept.models.modules import PointModule, PointSequential
+ 
++_SubMConv3d = (
++    spconv.SubMConv3d
++    if (spconv is not None and torch.cuda.is_available())
++    else mps_compat.SubMConv3d
++)
++
+ 
+ class RPE(torch.nn.Module):
+     def __init__(self, patch_size, num_heads):
+@@ -65,6 +79,8 @@ class SerializedAttention(PointModule):
+         self.upcast_attention = upcast_attention
+         self.upcast_softmax = upcast_softmax
+         self.enable_rpe = enable_rpe
++        if enable_flash and (flash_attn is None or not torch.cuda.is_available()):
++            enable_flash = False
+         self.enable_flash = enable_flash
+         if enable_flash:
+             assert (
+@@ -184,18 +200,25 @@ class SerializedAttention(PointModule):
+             q, k, v = (
+                 qkv.reshape(-1, K, 3, H, C // H).permute(2, 0, 3, 1, 4).unbind(dim=0)
+             )
+-            # attn
+-            if self.upcast_attention:
+-                q = q.float()
+-                k = k.float()
+-            attn = (q * self.scale) @ k.transpose(-2, -1)  # (N', H, K, K)
+-            if self.enable_rpe:
+-                attn = attn + self.rpe(self.get_rel_pos(point, order))
+-            if self.upcast_softmax:
+-                attn = attn.float()
+-            attn = self.softmax(attn)
+-            attn = self.attn_drop(attn).to(qkv.dtype)
+-            feat = (attn @ v).transpose(1, 2).reshape(-1, C)
++            if not self.enable_rpe and not self.upcast_attention and not self.upcast_softmax:
++                feat = F.scaled_dot_product_attention(
++                    q, k, v,
++                    dropout_p=self.attn_drop.p if self.training else 0.0,
++                    scale=self.scale,
++                ).transpose(1, 2).reshape(-1, C)
++            else:
++                # attn
++                if self.upcast_attention:
++                    q = q.float()
++                    k = k.float()
++                attn = (q * self.scale) @ k.transpose(-2, -1)  # (N', H, K, K)
++                if self.enable_rpe:
++                    attn = attn + self.rpe(self.get_rel_pos(point, order))
++                if self.upcast_softmax:
++                    attn = attn.float()
++                attn = self.softmax(attn)
++                attn = self.attn_drop(attn).to(qkv.dtype)
++                feat = (attn @ v).transpose(1, 2).reshape(-1, C)
+         else:
+             feat = flash_attn.flash_attn_varlen_qkvpacked_func(
+                 qkv.half().reshape(-1, 3, H, C // H),
+@@ -267,7 +290,7 @@ class Block(PointModule):
+         self.pre_norm = pre_norm
+ 
+         self.cpe = PointSequential(
+-            spconv.SubMConv3d(
++            _SubMConv3d(
+                 channels,
+                 channels,
+                 kernel_size=3,
+@@ -405,11 +428,16 @@ class SerializedPooling(PointModule):
+             inverse = inverse[perm]
+ 
+         # collect information
++        _seg_csr = (
++            torch_scatter.segment_csr
++            if (torch_scatter is not None and point.feat.is_cuda)
++            else mps_compat.segment_csr
++        )
+         point_dict = Dict(
+-            feat=torch_scatter.segment_csr(
++            feat=_seg_csr(
+                 self.proj(point.feat)[indices], idx_ptr, reduce=self.reduce
+             ),
+-            coord=torch_scatter.segment_csr(
++            coord=_seg_csr(
+                 point.coord[indices], idx_ptr, reduce="mean"
+             ),
+             grid_coord=point.grid_coord[head_indices] >> pooling_depth,
+@@ -489,7 +517,7 @@ class Embedding(PointModule):
+ 
+         # TODO: check remove spconv
+         self.stem = PointSequential(
+-            conv=spconv.SubMConv3d(
++            conv=_SubMConv3d(
+                 in_channels,
+                 embed_channels,
+                 kernel_size=5,
+diff --git a/pointcept/models/SAMPart3D.py b/pointcept/models/SAMPart3D.py
+index a54166d..1b661bc 100644
+--- a/pointcept/models/SAMPart3D.py
++++ b/pointcept/models/SAMPart3D.py
+@@ -2,7 +2,10 @@ from addict import Dict
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+-import spconv.pytorch as spconv
++try:
++    import spconv.pytorch as spconv
++except ImportError:
++    spconv = None
+ 
+ try:
+     import flash_attn
+@@ -11,7 +14,11 @@ except ImportError:
+ 
+ from pointcept.models.builder import MODELS, build_model
+ from pointcept.models.utils.structure import Point
+-import tinycudann as tcnn
++from pointcept.models.utils.mps_compat import get_device, PyTorchMLP
++try:
++    import tinycudann as tcnn
++except ImportError:
++    tcnn = None
+ from pointcept.datasets.sampart3d_util import *
+ 
+ 
+@@ -31,35 +38,48 @@ class SAMPart3D(nn.Module):
+ 
+         self.use_hierarchy_losses = use_hierarchy_losses
+         self.max_grouping_scale = max_grouping_scale
+-        self.device = "cuda"
++        self.device = get_device()
+         self.quantile_transformer = None
+ 
+         self.backbone = build_model(backbone)
+         self.init_feat = None
+ 
+-        self.instance_net = tcnn.Network(
+-            n_input_dims=backbone_dim+1,
+-            n_output_dims=output_dim,
+-            network_config={
+-                "otype": "CutlassMLP",
+-                "activation": "ReLU",
+-                "output_activation": "None",
+-                "n_neurons": 384,
+-                "n_hidden_layers": 6,
+-            },
+-        )
+-
+-        self.pos_net = tcnn.Network(
+-            n_input_dims=pcd_feat_dim+1,
+-            n_output_dims=output_dim,
+-            network_config={
+-                "otype": "CutlassMLP",
+-                "activation": "ReLU",
+-                "output_activation": "None",
+-                "n_neurons": 384,
+-                "n_hidden_layers": 4,
+-            },
+-        )
++        if tcnn is not None and self.device.type == "cuda":
++            self.instance_net = tcnn.Network(
++                n_input_dims=backbone_dim + 1,
++                n_output_dims=output_dim,
++                network_config={
++                    "otype": "CutlassMLP",
++                    "activation": "ReLU",
++                    "output_activation": "None",
++                    "n_neurons": 384,
++                    "n_hidden_layers": 6,
++                },
++            )
++            self.pos_net = tcnn.Network(
++                n_input_dims=pcd_feat_dim + 1,
++                n_output_dims=output_dim,
++                network_config={
++                    "otype": "CutlassMLP",
++                    "activation": "ReLU",
++                    "output_activation": "None",
++                    "n_neurons": 384,
++                    "n_hidden_layers": 4,
++                },
++            )
++        else:
++            self.instance_net = PyTorchMLP(
++                n_input_dims=backbone_dim + 1,
++                n_output_dims=output_dim,
++                n_neurons=384,
++                n_hidden_layers=6,
++            )
++            self.pos_net = PyTorchMLP(
++                n_input_dims=pcd_feat_dim + 1,
++                n_output_dims=output_dim,
++                n_neurons=384,
++                n_hidden_layers=4,
++            )
+ 
+         if freeze_backbone:
+             for name, param in self.named_parameters():
+@@ -119,18 +139,19 @@ class SAMPart3D(nn.Module):
+         mask_full_negative = ~mask_full_positive
+ 
+         # Create a block mask to only consider pairs within the same image -- no cross-image pairs
++        dev = input_id1.device
+         chunk_size = input_dict["nPxImg"]  # i.e., the number of rays per image
+         num_chunks = input_id1.shape[0] // chunk_size  # i.e., # of images in the batch
+         block_mask = torch.kron(
+-            torch.eye(num_chunks, device=self.device, dtype=bool),
+-            torch.ones((chunk_size, chunk_size), device=self.device, dtype=bool),
++            torch.eye(num_chunks, device=dev, dtype=torch.bool),
++            torch.ones((chunk_size, chunk_size), device=dev, dtype=torch.bool),
+         )  # block-diagonal matrix, to consider only pairs within the same image
+         
+         # Only consider upper triangle to avoid double-counting
+         block_mask = torch.triu(block_mask, diagonal=0)  
+         # Only consider pairs where both points are valid (-1 means not in mask / invalid)
+         block_mask = block_mask * (labels1_expanded != -1) * (labels2_expanded != -1)
+-        diag_mask = torch.eye(block_mask.shape[0], device=self.device, dtype=bool)
++        diag_mask = torch.eye(block_mask.shape[0], device=dev, dtype=torch.bool)
+         scale = input_dict["scale"].view(-1, 1)
+ 
+         ####################################################################################
+@@ -192,14 +213,15 @@ class SAMPart3D(nn.Module):
+         return loss_dict
+     
+     def forward(self, input_dict):
++        dev = next(self.parameters()).device
++        self.device = dev
+         for k, v in input_dict.items():
+             if isinstance(v, torch.Tensor):
+-                input_dict[k] = v.cuda()
+-                # print(k, v.shape)
++                input_dict[k] = v.to(dev)
+         data_dict = input_dict["obj"]
+         for k, v in data_dict.items():
+             if isinstance(v, torch.Tensor):
+-                data_dict[k] = v.cuda()
++                data_dict[k] = v.to(dev)
+         data_dict["grid_size"] = 0.01
+         if self.training:
+             loss_dict = self.get_loss(input_dict, data_dict)
+diff --git a/pointcept/models/modules.py b/pointcept/models/modules.py
+index 8a737ae..cb91738 100644
+--- a/pointcept/models/modules.py
++++ b/pointcept/models/modules.py
+@@ -1,8 +1,12 @@
+ import sys
+ import torch.nn as nn
+-import spconv.pytorch as spconv
++try:
++    import spconv.pytorch as spconv
++except ImportError:
++    spconv = None
+ from collections import OrderedDict
+ from pointcept.models.utils.structure import Point
++from pointcept.models.utils import mps_compat
+ 
+ 
+ class PointModule(nn.Module):
+@@ -61,7 +65,7 @@ class PointSequential(PointModule):
+             if isinstance(module, PointModule):
+                 input = module(input)
+             # Spconv module
+-            elif spconv.modules.is_spconv_module(module):
++            elif mps_compat.is_spconv_module(module):
+                 if isinstance(input, Point):
+                     input.sparse_conv_feat = module(input.sparse_conv_feat)
+                     input.feat = input.sparse_conv_feat.features
+@@ -75,7 +79,11 @@ class PointSequential(PointModule):
+                         input.sparse_conv_feat = input.sparse_conv_feat.replace_feature(
+                             input.feat
+                         )
+-                elif isinstance(input, spconv.SparseConvTensor):
++                elif isinstance(
++                    input,
++                    (mps_compat.SparseConvTensor,)
++                    + ((spconv.SparseConvTensor,) if spconv is not None else ()),
++                ):
+                     if input.indices.shape[0] != 0:
+                         input = input.replace_feature(module(input.features))
+                 else:
+diff --git a/pointcept/models/utils/mps_compat.py b/pointcept/models/utils/mps_compat.py
+new file mode 100644
+index 0000000..8de9fae
+--- /dev/null
++++ b/pointcept/models/utils/mps_compat.py
+@@ -0,0 +1,345 @@
++"""
++Device-agnostic pure-PyTorch / Apple Silicon MPS drop-ins for SAMPart3D's
++CUDA-only dependencies (spconv, torch_scatter, pointops, tinycudann).
++
++When running on Linux + CUDA with native extensions installed, callers can still
++use the native extensions; on macOS (MPS) or CPU, these drop-ins run natively
++with exact state_dict compatibility for pretrained PTv3-object weights.
++"""
++
++from __future__ import annotations
++
++import os
++import math
++from typing import Dict, List, Optional, Tuple, Union
++
++import numpy as np
++from scipy.spatial import cKDTree
++import torch
++import torch.nn as nn
++
++
++def get_device(device: Optional[Union[str, torch.device]] = None) -> torch.device:
++    """Resolve compute device: explicit arg > SAMPART3D_DEVICE > cuda > mps > cpu."""
++    if device is not None:
++        return torch.device(device)
++    env_dev = os.environ.get("SAMPART3D_DEVICE")
++    if env_dev:
++        return torch.device(env_dev)
++    if torch.cuda.is_available():
++        return torch.device("cuda")
++    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
++        return torch.device("mps")
++    return torch.device("cpu")
++
++
++# ---------------------------------------------------------------------------
++# 1. Pure-PyTorch torch_scatter.segment_csr drop-in
++# ---------------------------------------------------------------------------
++def segment_csr(
++    src: torch.Tensor, indptr: torch.Tensor, reduce: str = "sum"
++) -> torch.Tensor:
++    """Pure-PyTorch drop-in for torch_scatter.segment_csr (1D indptr)."""
++    num_segments = indptr.numel() - 1
++    if num_segments == 1:
++        start = int(indptr[0].item())
++        end = int(indptr[1].item())
++        seg = src[start:end]
++        if reduce == "sum":
++            return seg.sum(dim=0, keepdim=True)
++        if reduce == "mean":
++            return seg.mean(dim=0, keepdim=True)
++        if reduce == "min":
++            return seg.min(dim=0, keepdim=True).values
++        if reduce == "max":
++            return seg.max(dim=0, keepdim=True).values
++        raise ValueError(f"Unsupported reduce={reduce!r}")
++
++    indptr_cpu = indptr.detach().cpu().tolist()
++    out_chunks = []
++    for i in range(num_segments):
++        seg = src[indptr_cpu[i] : indptr_cpu[i + 1]]
++        if reduce == "sum":
++            out_chunks.append(seg.sum(dim=0))
++        elif reduce == "mean":
++            out_chunks.append(seg.mean(dim=0))
++        elif reduce == "min":
++            out_chunks.append(seg.min(dim=0).values)
++        elif reduce == "max":
++            out_chunks.append(seg.max(dim=0).values)
++        else:
++            raise ValueError(f"Unsupported reduce={reduce!r}")
++    return torch.stack(out_chunks, dim=0)
++
++
++# ---------------------------------------------------------------------------
++# 2. Pure-PyTorch / SciPy pointops.knn_query drop-in
++# ---------------------------------------------------------------------------
++def knn_query(
++    nsample: int,
++    xyz: torch.Tensor,
++    offset: torch.Tensor,
++    new_xyz: Optional[torch.Tensor] = None,
++    new_offset: Optional[torch.Tensor] = None,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """
++    Drop-in replacement for pointops.knn_query using scipy.spatial.cKDTree.
++    Supports single-cloud or batched point clouds via offset tensors.
++    Returns (indices [M, nsample] int64, distances [M, nsample] float32) on xyz.device.
++    """
++    if new_xyz is None:
++        new_xyz = xyz
++        new_offset = offset
++
++    device = xyz.device
++    xyz_np = xyz.detach().cpu().numpy().astype(np.float32, copy=False)
++    new_xyz_np = new_xyz.detach().cpu().numpy().astype(np.float32, copy=False)
++
++    off = offset.detach().cpu().reshape(-1).tolist()
++    new_off = new_offset.detach().cpu().reshape(-1).tolist()
++
++    all_idx = []
++    all_dist = []
++    prev_o = 0
++    prev_no = 0
++    for o, no in zip(off, new_off):
++        ref = xyz_np[prev_o:o]
++        qry = new_xyz_np[prev_no:no]
++        if len(qry) == 0:
++            all_idx.append(np.empty((0, nsample), dtype=np.int64))
++            all_dist.append(np.empty((0, nsample), dtype=np.float32))
++        else:
++            tree = cKDTree(ref)
++            dists, idxs = tree.query(qry, k=nsample, workers=-1)
++            if nsample == 1:
++                dists = dists[:, None]
++                idxs = idxs[:, None]
++            all_idx.append(idxs.astype(np.int64) + prev_o)
++            all_dist.append(dists.astype(np.float32))
++        prev_o = o
++        prev_no = no
++
++    idx_t = torch.from_numpy(np.concatenate(all_idx, axis=0)).to(device)
++    dist_t = torch.from_numpy(np.concatenate(all_dist, axis=0)).to(device)
++    return idx_t, dist_t
++
++
++# ---------------------------------------------------------------------------
++# 3. Pure-PyTorch spconv.pytorch drop-in (SparseConvTensor + SubMConv3d)
++# ---------------------------------------------------------------------------
++class SparseConvTensor:
++    """Minimal drop-in for spconv.pytorch.SparseConvTensor."""
++
++    def __init__(
++        self,
++        features: torch.Tensor,
++        indices: torch.Tensor,
++        spatial_shape: List[int],
++        batch_size: int,
++        indice_dict: Optional[Dict] = None,
++    ):
++        self.features = features
++        self.indices = indices
++        self.spatial_shape = list(spatial_shape)
++        self.batch_size = int(batch_size)
++        self.indice_dict = {} if indice_dict is None else indice_dict
++
++    def replace_feature(self, feature: torch.Tensor) -> "SparseConvTensor":
++        return SparseConvTensor(
++            features=feature,
++            indices=self.indices,
++            spatial_shape=self.spatial_shape,
++            batch_size=self.batch_size,
++            indice_dict=self.indice_dict,
++        )
++
++
++def _pack_coords_np(coords: np.ndarray) -> np.ndarray:
++    """Pack (N, 4) int32 (b, x, y, z) into unique int64 keys."""
++    # Offset coordinates by 2^15 so small negative neighbor shifts stay non-negative.
++    b = coords[:, 0].astype(np.int64)
++    x = coords[:, 1].astype(np.int64) + 32768
++    y = coords[:, 2].astype(np.int64) + 32768
++    z = coords[:, 3].astype(np.int64) + 32768
++    return (b << 48) | (x << 32) | (y << 16) | z
++
++
++def _build_subm_rulebook(
++    indices: torch.Tensor,
++    kernel_size: Tuple[int, int, int],
++    device: torch.device,
++) -> List[Tuple[int, torch.Tensor, torch.Tensor]]:
++    """
++    Build sparse neighbor pairs (flat_k, in_idx, out_idx) for SubMConv3d.
++    For each output voxel at (b, x, y, z) and kernel offset (dx, dy, dz),
++    finds active input voxels at (b, x + dx, y + dy, z + dz).
++    """
++    kd, kh, kw = kernel_size
++    hd, hh, hw = kd // 2, kh // 2, kw // 2
++
++    coords_np = indices.detach().cpu().numpy().astype(np.int32, copy=False)
++    keys = _pack_coords_np(coords_np)
++    sort_order = np.argsort(keys)
++    sorted_keys = keys[sort_order]
++
++    # Deduplicate if multiple points landed on the same voxel (keeps first match, same as spconv hash)
++    n = len(coords_np)
++    rulebook: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
++    flat_k = 0
++    for iz in range(kd):
++        dz = iz - hd
++        for iy in range(kh):
++            dy = iy - hh
++            for ix in range(kw):
++                dx = ix - hw
++                if dz == 0 and dy == 0 and dx == 0:
++                    # Center tap is always identity!
++                    rulebook.append((flat_k, None, None))
++                else:
++                    shifted = coords_np.copy()
++                    shifted[:, 1] += dz
++                    shifted[:, 2] += dy
++                    shifted[:, 3] += dx
++                    q_keys = _pack_coords_np(shifted)
++                    pos = np.searchsorted(sorted_keys, q_keys)
++                    valid = (pos < n)
++                    if np.any(valid):
++                        valid_pos = pos[valid]
++                        matched = sorted_keys[valid_pos] == q_keys[valid]
++                        if np.any(matched):
++                            out_idx = np.nonzero(valid)[0][matched]
++                            in_idx = sort_order[valid_pos[matched]]
++                            rulebook.append(
++                                (
++                                    flat_k,
++                                    torch.from_numpy(in_idx.astype(np.int64)).to(device),
++                                    torch.from_numpy(out_idx.astype(np.int64)).to(device),
++                                )
++                            )
++                flat_k += 1
++    return rulebook
++
++
++class SubMConv3d(nn.Module):
++    """
++    Pure-PyTorch / MPS drop-in for spconv.pytorch.SubMConv3d.
++    Uses exact spconv 2.x weight layout: (out_channels, kD, kH, kW, in_channels).
++    """
++
++    is_spconv_fallback = True
++
++    def __init__(
++        self,
++        in_channels: int,
++        out_channels: int,
++        kernel_size: Union[int, Tuple[int, int, int]],
++        stride: int = 1,
++        padding: int = 0,
++        dilation: int = 1,
++        groups: int = 1,
++        bias: bool = True,
++        indice_key: Optional[str] = None,
++        **kwargs,
++    ):
++        super().__init__()
++        if isinstance(kernel_size, int):
++            kernel_size = (kernel_size, kernel_size, kernel_size)
++        self.in_channels = in_channels
++        self.out_channels = out_channels
++        self.kernel_size = tuple(kernel_size)
++        self.stride = stride
++        self.padding = padding
++        self.dilation = dilation
++        self.groups = groups
++        self.indice_key = indice_key
++
++        kd, kh, kw = self.kernel_size
++        self.weight = nn.Parameter(
++            torch.empty(out_channels, kd, kh, kw, in_channels)
++        )
++        if bias:
++            self.bias = nn.Parameter(torch.empty(out_channels))
++        else:
++            self.register_parameter("bias", None)
++        self.reset_parameters()
++
++    def reset_parameters(self):
++        n = self.in_channels * math.prod(self.kernel_size)
++        stdv = 1.0 / math.sqrt(n)
++        self.weight.data.uniform_(-stdv, stdv)
++        if self.bias is not None:
++            self.bias.data.uniform_(-stdv, stdv)
++
++    def forward(self, x: SparseConvTensor) -> SparseConvTensor:
++        feat = x.features
++        device = feat.device
++        cache_key = (self.indice_key, self.kernel_size, str(device))
++        if self.indice_key is not None and cache_key in x.indice_dict:
++            rulebook = x.indice_dict[cache_key]
++        else:
++            rulebook = _build_subm_rulebook(x.indices, self.kernel_size, device)
++            if self.indice_key is not None:
++                x.indice_dict[cache_key] = rulebook
++
++        # Reshape weights to (K_total, out_c, in_c)
++        w = self.weight.permute(1, 2, 3, 0, 4).reshape(
++            -1, self.out_channels, self.in_channels
++        )
++
++        out = torch.zeros(
++            (feat.shape[0], self.out_channels),
++            dtype=feat.dtype,
++            device=device,
++        )
++        for flat_k, in_idx, out_idx in rulebook:
++            wk = w[flat_k]  # (out_c, in_c)
++            if in_idx is None:
++                # Center tap: identity indices
++                out = out + feat @ wk.t()
++            else:
++                out.index_add_(0, out_idx, feat.index_select(0, in_idx) @ wk.t())
++
++        if self.bias is not None:
++            out = out + self.bias
++
++        return x.replace_feature(out)
++
++
++def is_spconv_module(module: nn.Module) -> bool:
++    if getattr(module, "is_spconv_fallback", False):
++        return True
++    try:
++        import spconv.pytorch as _spconv
++        return _spconv.modules.is_spconv_module(module)
++    except Exception:
++        return False
++
++
++# ---------------------------------------------------------------------------
++# 4. Pure-PyTorch CutlassMLP drop-in (tinycudann.Network)
++# ---------------------------------------------------------------------------
++class PyTorchMLP(nn.Module):
++    """
++    Pure-PyTorch drop-in for tinycudann.Network(otype='CutlassMLP').
++    Matches ReLU hidden layers + linear output layer on MPS / CUDA / CPU.
++    """
++
++    def __init__(
++        self,
++        n_input_dims: int,
++        n_output_dims: int,
++        n_neurons: int = 384,
++        n_hidden_layers: int = 4,
++    ):
++        super().__init__()
++        layers: List[nn.Module] = []
++        in_dim = n_input_dims
++        for _ in range(n_hidden_layers):
++            layers.append(nn.Linear(in_dim, n_neurons))
++            layers.append(nn.ReLU(inplace=True))
++            in_dim = n_neurons
++        layers.append(nn.Linear(in_dim, n_output_dims))
++        self.net = nn.Sequential(*layers)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        return self.net(x)
+diff --git a/pointcept/models/utils/structure.py b/pointcept/models/utils/structure.py
+index b1f811a..cea014a 100644
+--- a/pointcept/models/utils/structure.py
++++ b/pointcept/models/utils/structure.py
+@@ -1,5 +1,10 @@
+ import torch
+-import spconv.pytorch as spconv
++try:
++    import spconv.pytorch as spconv
++except ImportError:
++    spconv = None
++
++from pointcept.models.utils import mps_compat
+ 
+ try:
+     import ocnn
+@@ -9,7 +14,10 @@ from addict import Dict
+ 
+ from pointcept.models.utils.serialization import encode, decode
+ from pointcept.models.utils import offset2batch, batch2offset
+-import torch_scatter
++try:
++    import torch_scatter
++except ImportError:
++    torch_scatter = None
+ 
+ class Point(Dict):
+     """
+@@ -67,7 +75,12 @@ class Point(Dict):
+             # (adjust `grid_size` to what your want)
+             assert {"grid_size", "coord"}.issubset(self.keys())
+             idx_ptr = torch.nn.functional.pad(self.offset, (1, 0), value=0)
+-            min_coord = torch_scatter.segment_csr(self.coord, idx_ptr, reduce="min")
++            _seg_csr = (
++                torch_scatter.segment_csr
++                if (torch_scatter is not None and self.coord.is_cuda)
++                else mps_compat.segment_csr
++            )
++            min_coord = _seg_csr(self.coord, idx_ptr, reduce="min")
+             self["grid_coord"] = torch.div(
+                 self.coord - min_coord[self.batch],
+                 self.grid_size,
+@@ -94,9 +107,19 @@ class Point(Dict):
+         #  Order2 ([n]),
+         #   ...
+         #  OrderN ([n])] (k, n)
+-        code = [
+-            encode(self.grid_coord, self.batch, depth, order=order_) for order_ in order
+-        ]
++        # Run bitwise serialization on CPU when on MPS (MPS lacks some int64 bitwise ops)
++        orig_device = self.grid_coord.device
++        if orig_device.type == "mps":
++            gc_enc = self.grid_coord.cpu()
++            batch_enc = self.batch.cpu()
++            code = [
++                encode(gc_enc, batch_enc, depth, order=order_).to(orig_device)
++                for order_ in order
++            ]
++        else:
++            code = [
++                encode(self.grid_coord, self.batch, depth, order=order_) for order_ in order
++            ]
+         code = torch.stack(code)
+         order = torch.argsort(code)
+         inverse = torch.zeros_like(order).scatter_(
+@@ -145,7 +168,12 @@ class Point(Dict):
+             # (adjust `grid_size` to what your want)
+             assert {"grid_size", "coord"}.issubset(self.keys())
+             idx_ptr = torch.nn.functional.pad(self.offset, (1, 0), value=0)
+-            min_coord = torch_scatter.segment_csr(self.coord, idx_ptr, reduce="min")
++            _seg_csr = (
++                torch_scatter.segment_csr
++                if (torch_scatter is not None and self.coord.is_cuda)
++                else mps_compat.segment_csr
++            )
++            min_coord = _seg_csr(self.coord, idx_ptr, reduce="min")
+             self["grid_coord"] = torch.div(
+                 self.coord - min_coord[self.batch],
+                 self.grid_size,
+@@ -157,7 +185,12 @@ class Point(Dict):
+             sparse_shape = torch.add(
+                 torch.max(self.grid_coord, dim=0).values, pad
+             ).tolist()
+-        sparse_conv_feat = spconv.SparseConvTensor(
++        _sp_cls = (
++            spconv.SparseConvTensor
++            if (spconv is not None and self.feat.is_cuda)
++            else mps_compat.SparseConvTensor
++        )
++        sparse_conv_feat = _sp_cls(
+             features=self.feat,
+             indices=torch.cat(
+                 [self.batch.unsqueeze(-1).int(), self.grid_coord.int()], dim=1
+diff --git a/pointcept/utils/visualization.py b/pointcept/utils/visualization.py
+index 7a010dd..49536ff 100644
+--- a/pointcept/utils/visualization.py
++++ b/pointcept/utils/visualization.py
+@@ -6,7 +6,10 @@ Please cite our work if the code is helpful to you.
+ """
+ 
+ import os
+-import open3d as o3d
++try:
++    import open3d as o3d
++except ImportError:
++    o3d = None
+ import numpy as np
+ import torch
+ 
