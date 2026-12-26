@@ -1,5 +1,5 @@
 diff --git a/pointcept/datasets/dataset_render_16views.py b/pointcept/datasets/dataset_render_16views.py
-index 4ed6e7f..0a604bd 100644
+index 4ed6e7f..8312b79 100644
 --- a/pointcept/datasets/dataset_render_16views.py
 +++ b/pointcept/datasets/dataset_render_16views.py
 @@ -7,7 +7,10 @@ import torch
@@ -67,7 +67,7 @@ index 4ed6e7f..0a604bd 100644
  
          camera_angle_x = self.meta_data['camera_angle_x']
          for i, c2w_opengl in enumerate(self.meta_data["transforms"]):
-@@ -144,37 +166,50 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -144,37 +166,53 @@ class SAMPart3DDataset16Views(Dataset):
              c2w_opengl = np.array(c2w_opengl)
              self.logger.info(f"Processing frame_{i}")
              rgb_path = join(self.data_root, f"render_{i:04d}.webp")
@@ -118,8 +118,12 @@ index 4ed6e7f..0a604bd 100644
              # Calculate groups 
              try:
 -                masks = SAM_model(img, points_per_side=32, pred_iou_thresh=0.9, stability_score_thresh=0.9)
+-                masks = masks['masks']
 +                masks = SAM_model(img, points_per_side=sam_points_per_side, pred_iou_thresh=0.9, stability_score_thresh=0.9)
-                 masks = masks['masks']
++                masks = [
++                    m.detach().cpu().numpy().astype(bool) if isinstance(m, torch.Tensor) else np.asarray(m, dtype=bool)
++                    for m in masks['masks']
++                ]
                  masks = sorted(masks, key=lambda x: x.sum())
 -            except:
 +            except Exception as exc:
@@ -127,7 +131,15 @@ index 4ed6e7f..0a604bd 100644
                  masks = []
  
              # mask filter
-@@ -259,7 +294,7 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -252,14 +290,13 @@ class SAMPart3DDataset16Views(Dataset):
+         # For all 2D groups,
+         # 1) Denoise the masks (through eroding)
+         all_masks = torch.stack(
+-            # [torch.from_numpy(_["segmentation"]).to(self.device) for _ in masks]
+-            [torch.from_numpy(_).to(self.device) for _ in masks]
++            [torch.as_tensor(_, device=self.device) for _ in masks]
+         )
+         # erode all masks using 3x3 kernel
          # ignore erode
          eroded_masks = torch.conv2d(
              all_masks.unsqueeze(1).float(),
@@ -136,7 +148,7 @@ index 4ed6e7f..0a604bd 100644
              padding=1,
          )
          eroded_masks = (eroded_masks >= 5).squeeze(1)  # (num_masks, H, W)
-@@ -347,8 +382,10 @@ class SAMPart3DDataset16Views(Dataset):
+@@ -347,8 +384,10 @@ class SAMPart3DDataset16Views(Dataset):
          return pixel_mask_array
  
      def get_data_list(self):

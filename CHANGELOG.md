@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Normalize SAM `mask-generation` outputs across `transformers 4.x` (`np.ndarray`) and `5.x` (`torch.Tensor`).
 - Gemini Neon: Patch `torchvision.ops.nms` dtype mismatch (`boxes` float32 vs `scores` float16) when running Hugging Face SAM in float16 on MPS/CUDA.
 - Gemini Neon: Cast `float64` tensors to `float32` before `.to(mps)` in `dataset_render_16views.py` and `SAMPart3D.py` to avoid MPS float64 conversion errors.
 - Gemini Neon: Add one-command macOS wrapper scripts (`setup_mac.sh`, `run_mac.sh`) matching `squadgen-mac` conventions.
