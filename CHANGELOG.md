@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Update `README.md` with verified MLX + `--fast` Paladin benchmark (`3.9 min` core total, matching A40 `4.2 min`).
 - Gemini Neon: Enable multi-core `n_jobs=-1` for `sklearn.cluster.HDBSCAN` (with clean fallback for `cuML` on CUDA).
 - Gemini Neon: Pass `inputs=state, outputs=state` to `mx.compile` in `mlx_mlp.py` and add compiled `train_step` unit test in `tests/test_mlx_mlp.py`.
 - Gemini Neon: Add `--sam-points` and `--fast` (`points_per_side=24`) CLI/API options to `sampart3d_runner.py` for ~40% faster SAM mask extraction while keeping `sam-vit-huge`.

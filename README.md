@@ -19,9 +19,9 @@ cd sampart3d-mac
 ./setup_mac.sh
 
 # Segment any .glb, .obj, or .ply mesh (downloads facebook/sam-vit-huge on first run)
-./run_mac.sh /path/to/model.glb my_model --iters 500 --scales 0.0 0.5 1.0
+./run_mac.sh /path/to/model.glb my_model --iters 500 --scales 0.0 0.5 1.0 --fast
 
-# Re-cluster at any new scale in ~15 seconds (no retraining!)
+# Re-cluster at any new scale in seconds (no retraining!)
 python sampart3d_runner.py --recluster --out results/my_model --scales 0.2 0.35 0.75
 ```
 
@@ -33,16 +33,16 @@ Outputs land under `results/<run_name>/`:
 
 ## Verified Apple Silicon Benchmark
 
-Tested on a 32 GB Apple Silicon Mac (`torch 2.16.0` MPS, `iters=500`, `facebook/sam-vit-huge` FP16):
+Tested on a 32 GB Apple Silicon Mac (`torch 2.16.0` MPS + `mlx 0.33.0`, `iters=500`, `facebook/sam-vit-huge` FP16):
 
-| Stage | Device | Time | Notes |
-|---|---|---:|---|
-| 16-view RGB + linear Z-depth render | ModernGL (Metal/CGL) | **1.0 s** | Zero Blender required; `0.0011` median 3D depth error |
-| SAM 2D mask extraction (`16` views) | MPS (`float16`) | **160.4 s** | ~10 s/view (`points_per_side=32`) |
-| `PTv3-object` 3D backbone (`15k` pts) | MPS (`float32`) | **2.95 s** | Pure-PyTorch `SubMConv3d` + fused SDPA |
-| Per-object MLP training (`500` iters) | MPS (`float32`) | **192.1 s** | Loss `0.683 -> 0.041`; batched `bmm` contrastive loss |
-| HDBSCAN clustering (`scale 0.0`) | Apple Silicon CPU | **16.0 s** | `16` clean semantic parts on Paladin |
-| **Total (end-to-end)** | **Apple Silicon** | **~6.2 min** | Zero CUDA, zero Blender |
+| Stage | Baseline (MPS) | Optimized (MLX + `--fast`) | Notes |
+|---|---:|---:|---|
+| 16-view RGB + linear Z-depth | 1.0 s | **0.9 s** | ModernGL (zero Blender; `0.0011` median 3D depth error) |
+| SAM 2D masks (`16` views) | 160.4 s | **119.4 s** | FP16 on MPS (`points_per_side=24` vs `32`, same `347` 3D masks) |
+| `PTv3-object` backbone (`15k` pts) | 2.95 s | **2.06 s** | Pure-PyTorch `SubMConv3d` + fused SDPA |
+| Per-object MLP (`500` iters) | 192.1 s | **111.4 s** | Compiled `mlx` (`mx.compile`) AdamW; loss `0.631 -> 0.034` |
+| **Core total (before HDBSCAN)** | **5.9 min** | **3.9 min** | Matches cloud A40 (`4.2 min`) locally on a Mac |
+| HDBSCAN (`scale 0.0 / 0.5 / 1.0`) | 16–36 s/scale | **multi-core (`n_jobs=-1`)** | `17 / 10 / 8` clean semantic parts on Paladin |
 
 ## What Changed for macOS
 
