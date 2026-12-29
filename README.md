@@ -4,6 +4,8 @@
 
 Run **[`Pointcept/SAMPart3D`](https://github.com/Pointcept/SAMPart3D)** natively on **Apple Silicon Macs (M1/M2/M3/M4/M5)** using **Apple MLX + PyTorch MPS + ModernGL** — with **zero CUDA extensions to compile and zero Blender installation required**.
 
+![SAMPart3D on Apple Silicon — Viking, Ranger, Healer, Paladin](assets/hero.png)
+
 Split any textured **`.glb`, `.obj`, or `.ply`** 3D mesh into clean, selectable semantic parts (`parts_<scale>.glb` with original UVs & textures preserved) ready for **Blender, Godot, Unity, and Unreal Engine**. The same runner is device-agnostic (`cuda` → `mps` → `cpu`), so it also works on **Windows and Linux NVIDIA GPUs** without compiling `spconv`, `pointops`, `tiny-cuda-nn`, `flash-attn`, or `cuML`.
 
 ## Why This Port Exists

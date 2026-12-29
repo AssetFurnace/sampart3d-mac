@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Gemini Neon: Add 4-character hero showcase image (`assets/hero.png`) showing input GLBs and split parts for Viking, Ranger, Healer, and Paladin in `README.md`.
 - Gemini Neon: Polish `README.md` for public release with updated `bfloat16` MLX benchmarks, selectable `parts_<scale>.glb` output docs, SEO keywords, and AssetFurnace links.
 - Gemini Neon: Export textured multi-node `parts_<scale>.glb` (`part_00`, `part_01`, ...) alongside `mesh_<scale>.glb` in `sampart3d_runner.py` so every segmented part is directly selectable and movable in Blender / game engines.
 - Gemini Neon: Enable mixed-precision `bfloat16` matmuls (with `float32` master weights + loss) in `mlx_mlp.py` (~38% faster MLX MLP loop on Apple Silicon M5: `4.97s -> 3.60s` per 50 iters).
